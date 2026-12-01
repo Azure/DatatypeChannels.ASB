@@ -1,5 +1,5 @@
-# Untrusted definition: no Azure connection, release group, environment or signer.
-# Authorize only isolated PR pools, including the source-analysis pool.
+# Untrusted definition (avs-oss): no Azure connection, release group, environment or signer.
+# Builds on the Azure Linux pool; source analysis stays on Windows. Authorize only isolated PR pools.
 trigger: none
 
 pr:
@@ -25,7 +25,7 @@ extends:
     pool:
       name: $(PR_POOL_NAME)
       image: $(PR_POOL_IMAGE)
-      os: windows
+      os: linux
     sdl:
       sourceAnalysisPool:
         name: $(PR_SOURCE_ANALYSIS_POOL_NAME)

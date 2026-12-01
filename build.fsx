@@ -203,28 +203,20 @@ module Pipeline =
 
     [<RequireQualifiedAccess>]
     module Signing =
-        let requireConfiguration () =
-            for name in
-                [ "ESRP_CONNECTED_SERVICE_NAME"; "ESRP_AUTH_AKV_NAME"
-                  "ESRP_AUTH_CERT_NAME"; "ESRP_AUTH_SIGN_CERT_NAME" ] do
-                required name |> ignore
-            for name in [ "ESRP_APP_REGISTRATION_CLIENT_ID"; "ESRP_APP_REGISTRATION_TENANT_ID" ] do
-                match Guid.TryParse(required name) with
-                | true, value when value <> Guid.Empty -> ()
-                | _ -> invalidOp $"{name} must be a nonempty GUID."
-            for name in [ "ESRP_DLL_KEY_CODE"; "ESRP_NUGET_KEY_CODE" ] do
-                if not (Regex.IsMatch(required name, @"\ACP-[0-9]{6}\z")) then
-                    invalidOp $"{name} must match CP- followed by exactly six digits."
-
         let assertTrusted () =
             if not (canTest (required "BUILD_REPOSITORY_NAME") (required "BUILD_REASON")
                         (required "BUILD_SOURCEBRANCH")) then
                 invalidOp "Signing requires a trusted master run."
 
+        let assertWindows () =
+            if not (OperatingSystem.IsWindows()) then
+                invalidOp "OneBranch signing verification requires the approved Windows image."
+
         let verifyBinary (path: string) =
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "Authenticode verification requires the approved Windows image."
             // An inherited PSModulePath may resolve PowerShell 7 modules that Windows PowerShell cannot load.
+            // OneBranch silently signs with internal_azure_service (AME signer) if a profile is misspelled.
             let command =
                 sprintf """
 $ErrorActionPreference = 'Stop'
@@ -233,6 +225,9 @@ $signature = Get-AuthenticodeSignature -LiteralPath '%s'
 if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
     $null -eq $signature.SignerCertificate -or $null -eq $signature.TimeStamperCertificate) {
     throw 'Expected a valid, timestamped embedded Authenticode signature.'
+}
+if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporation,', [System.StringComparison]::Ordinal)) {
+    throw 'Expected the external_distribution Microsoft Corporation signer.'
 }
                     """ (path.Replace("'", "''"))
             run root "powershell" [ "-NoProfile"; "-NonInteractive"; "-Command"; command ]
@@ -263,10 +258,12 @@ if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode
         let destination = Path.Combine(artifact, "tests")
         if Directory.Exists destination then
             invalidOp "Test staging directory must not already exist."
+        // VSTest loads the DLL; the unused apphost (.exe on Windows, extensionless on Unix) is not part of this artifact.
+        let appHosts = set [ "DatatypeChannels.ASB.Tests.exe"; "DatatypeChannels.ASB.Tests" ]
         for file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories) do
-            // VSTest loads the DLL; the unused apphost is not part of this artifact.
-            if Path.GetFileName file <> "DatatypeChannels.ASB.Tests.exe" then
-                let target = Path.Combine(destination, Path.GetRelativePath(source, file))
+            let relative = Path.GetRelativePath(source, file)
+            if not (appHosts.Contains relative) then
+                let target = Path.Combine(destination, relative)
                 Directory.CreateDirectory(Path.GetDirectoryName target) |> ignore
                 File.Copy(file, target, false)
 
@@ -321,7 +318,7 @@ if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode
         package
 
     let stageReleaseTools artifact =
-        // 1ES release jobs have no checkout. Use this exact entrypoint, not a second runner.
+        // OneBranch release jobs have no checkout. Use this exact entrypoint, not a second runner.
         for relativePath in ["build.fsx"; "global.json"; "NuGet.config"; "RELEASE_NOTES.md"] do
             File.Copy(Path.Combine(root, relativePath), Path.Combine(artifact, relativePath), true)
 
@@ -334,7 +331,7 @@ if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode
 
     let prepareBinarySigning artifact =
         Signing.assertTrusted ()
-        Signing.requireConfiguration ()
+        Signing.assertWindows ()
         let directory = signingDirectory ()
         for path in [ directory; artifact ] do
             if Directory.Exists path
@@ -454,10 +451,9 @@ if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode
     let preparePublication artifact =
         assertRelease ()
         let package = verifySignedArtifact artifact
-        required "NUGET_PUBLISH_SERVICE_CONNECTION" |> ignore
-        // 1ES owns the push via its supported NuGet task; do not hide a raw push in a script.
+        // The governed OneBranch push task owns feed credentials; do not hide a raw push in a script.
         printfn "Validated %s (SHA256 %s)." (Path.GetFileName package) (packageHash package)
-        printfn "Ready for 1ES.PublishNuGet@1. This target does not publish packages."
+        printfn "Ready for the governed OneBranch push task. This target does not publish packages."
 
 Target.description "Remove local build output (no Azure operations)."
 Target.create "clean" (fun _ ->
@@ -594,13 +590,13 @@ Target.create "ci-stage" (fun _ -> Pipeline.stageArtifact (Pipeline.artifactDire
 Target.description "Build/check/package graph without Azure or publication credentials."
 Target.create "ci" ignore
 
-Target.description "Require trusted master and explicit ESRP v6 configuration."
+Target.description "Require trusted master on the Windows image that verifies OneBranch signing."
 Target.create "signing-preflight" (fun _ ->
     Pipeline.Signing.assertTrusted ()
-    Pipeline.Signing.requireConfiguration ()
+    Pipeline.Signing.assertWindows ()
 )
 
-Target.description "Compile/check and isolate first-party DLLs; pause for native ESRP signing."
+Target.description "Compile/check and isolate first-party DLLs; pause for OneBranch signing."
 Target.create "official-compile" (fun _ ->
     Pipeline.prepareBinarySigning (Pipeline.artifactDirectory ())
 )
@@ -630,7 +626,7 @@ Target.create "publish-artifact" (fun _ ->
     Pipeline.verifySignedArtifact (Pipeline.artifactDirectory ()) |> ignore
 )
 
-Target.description "Validate the tested package for 1ES.PublishNuGet@1; the governed task owns the push."
+Target.description "Validate the tested package for the governed OneBranch push task; never pushes."
 Target.create "publish" (fun _ -> Pipeline.preparePublication (Pipeline.artifactDirectory ()))
 
 Target.description "Release preparation alias for the artifact-only publish graph (never builds or pushes)."
@@ -668,11 +664,11 @@ Target.create "graph" (fun parameters ->
   ==> "ci-stage"
   ==> "ci"
 
-// Soft ordering keeps signing configuration out of the unsigned PR closure.
+// Soft ordering keeps the signing preflight out of the unsigned PR closure.
 "signing-preflight" ?=> "ci-preflight" |> ignore
 "signing-preflight" ?=> "check" |> ignore
 "official-compile" <== [ "signing-preflight"; "ci-build" ]
-// Native ESRP tasks separate these entrypoints; resume closures intentionally stand alone.
+// OneBranch signing tasks separate these entrypoints; resume closures intentionally stand alone.
 
 "check-trust"
   ==> "integration-artifact"

@@ -19,48 +19,8 @@ let rejects name action =
     let rejected = try action (); false with _ -> true
     check name rejected
 
-let sharedBuild = File.ReadAllText(Path.Combine(Build.root, ".pipelines/build.yml"))
-check "official build has native DLL and NuGet signing boundaries"
-    (sharedBuild.Contains("name: signArtifacts")
-     && sharedBuild.Contains("EsrpCodeSigning@6")
-     && sharedBuild.Contains("dotnet fsi build.fsx -t official-pack")
-     && sharedBuild.Contains("dotnet fsi build.fsx -t official-stage"))
-
-let signingConfiguration =
-    [ "ESRP_CONNECTED_SERVICE_NAME", "unit-test-only-not-a-connection"
-      "ESRP_APP_REGISTRATION_CLIENT_ID", string (Guid.NewGuid())
-      "ESRP_APP_REGISTRATION_TENANT_ID", string (Guid.NewGuid())
-      "ESRP_AUTH_AKV_NAME", "unit-test-only-vault"
-      "ESRP_AUTH_CERT_NAME", "unit-test-only-auth"
-      "ESRP_AUTH_SIGN_CERT_NAME", "unit-test-only-request"
-      "ESRP_DLL_KEY_CODE", "CP-230012"
-      "ESRP_NUGET_KEY_CODE", "CP-401405" ]
-
-let withEnvironment environment action =
-    let original = environment |> List.map (fun (name, _) -> name, Environment.GetEnvironmentVariable name)
-    try
-        environment |> List.iter Environment.SetEnvironmentVariable
-        action ()
-    finally
-        original |> List.iter Environment.SetEnvironmentVariable
-
-// Configuration-shape tests only: these invented fixture values never authorize or invoke ESRP.
-withEnvironment signingConfiguration (fun () ->
-    Signing.requireConfiguration ()
-    check "complete signing configuration shape accepted without external calls" true
-    for name, _ in signingConfiguration do
-        for value in [ ""; " "; "$(UNSET)"; "${{ unresolved }}"; "$[unresolved]" ] do
-            withEnvironment [ (name, value) ] (fun () ->
-                rejects $"signing rejects missing/unexpanded {name}: {value}"
-                    Signing.requireConfiguration)
-    for name in [ "ESRP_APP_REGISTRATION_CLIENT_ID"; "ESRP_APP_REGISTRATION_TENANT_ID" ] do
-        for value in [ "not-a-guid"; string Guid.Empty ] do
-            withEnvironment [ (name, value) ] (fun () ->
-                rejects $"signing rejects invalid GUID {name}: {value}" Signing.requireConfiguration)
-    for name in [ "ESRP_DLL_KEY_CODE"; "ESRP_NUGET_KEY_CODE" ] do
-        for value in [ "CP-1"; "CP-230012\n"; "CP-230012\"}"; "cp-230012"; "CP-１２３４５６" ] do
-            withEnvironment [ (name, value) ] (fun () ->
-                rejects $"signing rejects unsafe key code {name}: {value}" Signing.requireConfiguration))
+// The PR pipeline runs these checks on Linux; official builds run them on Windows.
+let isWindows = OperatingSystem.IsWindows()
 
 let configPath = Path.Combine(Build.root, "NuGet.config")
 check "repository has explicit NuGet configuration" (File.Exists configPath)
@@ -81,21 +41,23 @@ check "NuGet configuration contains no credentials"
     (config.Root.Elements()
      |> Seq.forall (fun element -> List.contains element.Name.LocalName ["packageSources"; "auditSources"]))
 
-let effectiveSources directory =
+let dotnetOutput directory (arguments: string list) =
     let start =
         ProcessStartInfo("dotnet", WorkingDirectory = directory, UseShellExecute = false,
                         RedirectStandardOutput = true, RedirectStandardError = true)
-    for argument in ["nuget"; "list"; "source"; "--format"; "short"] do
-        start.ArgumentList.Add argument
+    arguments |> List.iter start.ArgumentList.Add
     use child = Process.Start start
     let output = child.StandardOutput.ReadToEndAsync()
     let errors = child.StandardError.ReadToEndAsync()
-    if not (child.WaitForExit(30000)) then
+    if not (child.WaitForExit(60000)) then
         child.Kill(true)
-        failwith "NuGet source probe timed out."
-    check "NuGet source probe succeeded" (child.ExitCode = 0)
-    errors.GetAwaiter().GetResult() |> ignore
-    output.GetAwaiter().GetResult().Trim()
+        failwith "dotnet probe timed out."
+    child.ExitCode, output.GetAwaiter().GetResult(), errors.GetAwaiter().GetResult()
+
+let effectiveSources directory =
+    let code, output, _ = dotnetOutput directory ["nuget"; "list"; "source"; "--format"; "short"]
+    check "NuGet source probe succeeded" (code = 0)
+    output.Trim()
 
 check "normal SDK commands use only the repository feed"
     (effectiveSources Build.root = $"E {consumptionFeed}")
@@ -210,11 +172,9 @@ try
             ["BUILD_REPOSITORY_NAME"; "BUILD_REASON"; "BUILD_SOURCEBRANCH"; "BUILD_BUILDID"
              "PACKAGE_PATCH_OFFSET"; "RELEASE_REQUESTED"; "INTEGRATION_SUCCEEDED"
              "ARTIFACT_DIRECTORY"; "CHECK_DIRECTORY"
-             "NUGET_PUBLISH_SERVICE_CONNECTION"
              "SERVICE_BUS_NAMESPACE"; "AZURE_CLIENT_ID"; "AZURE_TENANT_ID"
              "AZURE_CLIENT_SECRET"; "AZURE_FEDERATED_TOKEN_FILE"] do
             start.Environment.Remove name |> ignore
-        for name, _ in signingConfiguration do start.Environment.Remove name |> ignore
         start.Environment["AZURE_CONFIG_DIR"] <- Path.Combine(fixtureRoot, "no-azure-session")
         // FSI uses the absolute installed host. No build, Git or Azure CLI is on PATH.
         start.Environment["PATH"] <- Path.Combine(fixtureRoot, "no-tools")
@@ -294,7 +254,7 @@ try
 
     expect "CI missing configuration fails before writing output" false
         "Configure ARTIFACT_DIRECTORY" ["-t"; "ci-preflight"] [] |> ignore
-    let missingTool = Path.Combine(fixtureRoot, "missing-tool.exe")
+    let missingTool = Path.Combine(fixtureRoot, "missing-tool")
     let missingToolMessage =
         try run fixtureRoot missingTool []; ""
         with error -> error.Message
@@ -302,12 +262,21 @@ try
         (missingToolMessage.Contains("Required preinstalled tool") && missingToolMessage.Contains("is unavailable"))
     check "preflight did not write build metadata"
         (not (File.Exists(Path.Combine(fixtureRoot, "Directory.Build.props"))))
-    expect "official compile rejects missing configuration before building" false
-        "Configure ESRP_CONNECTED_SERVICE_NAME" [ "-t"; "official-compile" ] releaseEnvironment |> ignore
-    expect "official preflight rejects unexpanded configuration" false "Configure ESRP_CONNECTED_SERVICE_NAME"
-        [ "-t"; "signing-preflight" ]
-        (releaseEnvironment @ [ ("ESRP_CONNECTED_SERVICE_NAME", "$(ESRP_CONNECTED_SERVICE_NAME)") ]) |> ignore
-    for target in [ "official-compile"; "official-pack"; "official-stage" ] do
+    let windowsImage = "OneBranch signing verification requires the approved Windows image."
+    // Windows passes the host gate and must still stop at CI configuration before building.
+    expect "official compile fails closed before building" false
+        (if isWindows then "Configure CHECK_DIRECTORY" else windowsImage)
+        [ "-t"; "official-compile" ] releaseEnvironment |> ignore
+    expect "single-target official compile keeps host and empty-directory gates" false
+        (if isWindows then "requires empty artifact and signing directories" else windowsImage)
+        [ "-s"; "-t"; "official-compile" ] releaseEnvironment |> ignore
+    if isWindows then
+        expect "trusted signing preflight accepts the Windows image" true ""
+            [ "-t"; "signing-preflight" ] releaseEnvironment |> ignore
+    else
+        expect "signing preflight rejects non-Windows hosts" false windowsImage
+            [ "-t"; "signing-preflight" ] releaseEnvironment |> ignore
+    for target in [ "signing-preflight"; "official-compile"; "official-pack"; "official-stage" ] do
         expect $"{target} cannot bypass trust with single-target" false "Signing requires a trusted master run."
             [ "-s"; "-t"; target ] (releaseEnvironment @ [ ("BUILD_REASON", "PullRequest") ]) |> ignore
     expect "official pack cannot silently build missing signed inputs" false
@@ -323,18 +292,25 @@ try
         (not (File.Exists(Path.Combine(fixtureRoot, "Directory.Build.props"))))
     expect "release rejects unsigned package without requiring Git or a signer" false
         "Expected a signed NuGet package" [ "-t"; "publish" ] releaseEnvironment |> ignore
-    expect "publication connection cannot authorize unsigned package" false "Expected a signed NuGet package"
-        ["-t"; "publish"]
-        (releaseEnvironment @ [("NUGET_PUBLISH_SERVICE_CONNECTION", "nonexistent-test-connection")]) |> ignore
     expect "single-target publish cannot bypass signature verification" false
         "Expected a signed NuGet package" [ "-s"; "-t"; "publish" ] releaseEnvironment |> ignore
     expect "integration artifact gate rejects unsigned package" false "Expected a signed NuGet package"
         [ "-s"; "-t"; "integration-artifact" ] releaseEnvironment |> ignore
     check "publication preflight preserves exact tested package hash" (packageHash artifactPackage = originalHash)
-    rejects "real Authenticode verifier rejects unsigned fixture"
-        (fun () -> Signing.verifyBinary testLibrary)
-    rejects "real dotnet NuGet verifier rejects unsigned fixture"
-        (fun () -> dotnet fixtureRoot [ "nuget"; "verify"; "--all"; artifactPackage ])
+    let binaryRejection =
+        try Signing.verifyBinary testLibrary; ""
+        with error -> error.Message
+    // A missing tool or host refusal must not masquerade as a real Authenticode rejection.
+    if isWindows then
+        check "real Authenticode verifier rejects unsigned fixture"
+            (binaryRejection = "powershell failed with exit code 1.")
+    else
+        check "non-Windows host refuses Authenticode verification"
+            (binaryRejection = "Authenticode verification requires the approved Windows image.")
+    let verifyCode, verifyOutput, verifyErrors =
+        dotnetOutput fixtureRoot [ "nuget"; "verify"; "--all"; artifactPackage ]
+    check "real dotnet NuGet verifier rejects unsigned fixture as NU3004"
+        (verifyCode <> 0 && (verifyOutput + verifyErrors).Contains("NU3004"))
     // A marker or even a forged signature entry is not successful signature verification.
     use forged = ZipFile.Open(artifactPackage, ZipArchiveMode.Update)
     use marker = new StreamWriter(forged.CreateEntry(".signature.p7s").Open())
@@ -373,7 +349,10 @@ for project, names in
         for name in names do File.WriteAllText(Path.Combine(directory, name), "old")
 let published = Path.Combine(Build.root, "tests/DatatypeChannels.ASB.Tests/bin/Release/net10.0/publish")
 File.WriteAllText(Path.Combine(published, "ThirdParty.dll"), "do-not-resign")
-File.WriteAllText(Path.Combine(published, "DatatypeChannels.ASB.Tests.exe"), "unused-apphost")
+// Windows and Unix apphost names; LICENSE proves other extensionless files still stage.
+let appHosts = [ "DatatypeChannels.ASB.Tests.exe"; "DatatypeChannels.ASB.Tests" ]
+for name in appHosts do File.WriteAllText(Path.Combine(published, name), "unused-apphost")
+File.WriteAllText(Path.Combine(published, "LICENSE"), "keep")
 copySignedBinaries ()
 for path in Directory.GetFiles(Build.root, "*.dll", SearchOption.AllDirectories) do
     let name = Path.GetFileName path
@@ -381,13 +360,14 @@ for path in Directory.GetFiles(Build.root, "*.dll", SearchOption.AllDirectories)
     if File.ReadAllText path <> expected then failwith "Exact-byte propagation failed."
 stageTestBinaries artifact
 let staged = Path.Combine(artifact, "tests")
-for name in [ product; tests; "ThirdParty.dll" ] do
+for name in [ product; tests; "ThirdParty.dll"; "LICENSE" ] do
     if File.ReadAllBytes(Path.Combine(staged, name)) <> File.ReadAllBytes(Path.Combine(published, name)) then
         failwith "Staging changed runtime bytes."
-if File.Exists(Path.Combine(staged, "DatatypeChannels.ASB.Tests.exe"))
-   || Directory.Exists(Path.Combine(staged, "publish")) then
-    failwith "Unused apphost or duplicate output staged."
-printfn "PASS: byte-copy fixture only; not a successful signature or ESRP execution"
+for name in appHosts do
+    if File.Exists(Path.Combine(staged, name)) then failwith ("Unused apphost staged: " + name)
+if Directory.Exists(Path.Combine(staged, "publish")) then
+    failwith "Duplicate output staged."
+printfn "PASS: byte-copy fixture only; not a successful signature or OneBranch signing execution"
     """)
     dotnet copyFixture [ "fsi"; copyProbe ]
     check "copy orchestration propagates exact bytes, preserves dependencies and stages runtime once" true
@@ -448,18 +428,25 @@ finally
     Directory.Delete(fixtureRoot, true)
 
 let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".."))
-let yaml =
-    File.ReadAllText(Path.Combine(root, ".pipelines/azure-pipelines.yml")).Replace("\r\n", "\n")
-let readOptional name =
-    let path = Path.Combine(root, name)
-    if File.Exists path then (File.ReadAllText path).Replace("\r\n", "\n") else ""
+// Git for Windows defaults to core.autocrlf=true and the repository has no .gitattributes.
+let readText name = File.ReadAllText(Path.Combine(root, name)).Replace("\r\n", "\n")
+let readOptional name = if File.Exists(Path.Combine(root, name)) then readText name else ""
 
+let official = readOptional ".pipelines/OneBranch.Official.yml"
 let prYaml = readOptional ".pipelines/azure-pipelines-pr.yml"
 let buildYaml = readOptional ".pipelines/build.yml"
-let combinedYaml = String.concat "\n" [yaml; prYaml; buildYaml]
+let combinedYaml = String.concat "\n" [official; prYaml; buildYaml]
+let pipelineFiles =
+    let directory = Path.Combine(root, ".pipelines")
+    if Directory.Exists directory then
+        Directory.GetFiles(directory, "*", SearchOption.AllDirectories) |> Array.map File.ReadAllText
+    else [||]
 
 for path in ["azure-pipelines.yml"; "azure-pipelines-pr.yml"; "eng/pipelines/build.yml"] do
     check $"pipeline YAML moved out of {path}" (not (File.Exists(Path.Combine(root, path))))
+check "1ES official definition is retired"
+    (not (File.Exists(Path.Combine(root, ".pipelines/azure-pipelines.yml"))))
+check "OneBranch official definition exists" (official.Length > 0)
 let dependabot = readOptional ".github/dependabot.yml"
 check "Dependabot configuration retained"
     (dependabot =
@@ -476,242 +463,295 @@ updates:
       default-days: 7
 """).Replace("\r\n", "\n"))
 
-// These are repository contracts, not a YAML parser or 1ES expansion engine.
-let section (start: string) (finish: string) (text: string) =
-    let first = text.IndexOf(start, StringComparison.Ordinal)
-    if first < 0 then ""
-    else
-        let last = text.IndexOf(finish, first + start.Length, StringComparison.Ordinal)
-        if last < 0 then text.Substring first else text.Substring(first, last - first)
+// These are repository contracts, not a YAML parser or template expansion engine.
+let indent (line: string) = line.Length - line.TrimStart().Length
 
-let release = section "      - stage: Release" "\n    - stage:" yaml
-let integration = section "    - stage: Integration" "\n    - ${{" yaml
-
-check "trusted build authenticates before FSI dependency resolution"
-    (yaml.Contains("authenticateRestore: true")
-     && buildYaml.Contains("- ${{ if eq(parameters.authenticateRestore, true) }}:\n      - task: NuGetAuthenticate@1")
-     && buildYaml.IndexOf("task: NuGetAuthenticate@1", StringComparison.Ordinal)
-        < buildYaml.IndexOf("dotnet fsi", StringComparison.Ordinal))
-check "integration authenticates before its first FSI invocation"
-    (integration.Contains("task: NuGetAuthenticate@1")
-     && integration.IndexOf("task: NuGetAuthenticate@1", StringComparison.Ordinal)
-        < integration.IndexOf("dotnet fsi", StringComparison.Ordinal))
-check "PR restore authentication defaults to off"
-    (not (prYaml.Contains("authenticateRestore:"))
-     && buildYaml.Contains("name: authenticateRestore\n  type: boolean\n  default: false"))
-check "native signing is compile-time official only"
-    (yaml.Contains("signArtifacts: true")
-     && buildYaml.Contains("name: signArtifacts\n  type: boolean\n  default: false")
-     && not (prYaml.Contains("signArtifacts:") || prYaml.Contains("ESRP_")))
-let signingSteps = section "    - ${{ if eq(parameters.signArtifacts, true) }}:" "\nnever-match" buildYaml
-let unsignedSteps = section "    - ${{ if eq(parameters.signArtifacts, false) }}:"
-                            "    - ${{ if eq(parameters.signArtifacts, true) }}:" buildYaml
-check "unsigned PR branch contains no signing resource reference"
-    (unsignedSteps.Contains("dotnet fsi build.fsx -t ci")
-     && not (unsignedSteps.Contains("ESRP_") || unsignedSteps.Contains("EsrpCodeSigning@")))
-check "signing tasks exist only within the trusted compile-time arm"
-    (buildYaml.Replace(signingSteps, "").Contains("EsrpCodeSigning@") |> not)
-check "official native boundaries follow compile, DLL signing, pack, NuGet signing, stage order"
-    ([ "dotnet fsi build.fsx -t official-compile"; "\"OperationCode\": \"SigntoolSign\""
-       "\"OperationCode\": \"SigntoolVerify\""; "dotnet fsi build.fsx -t official-pack"
-       "\"OperationCode\": \"NuGetSign\""; "\"OperationCode\": \"NuGetVerify\""
-       "dotnet fsi build.fsx -t official-stage" ]
-     |> List.map (fun value -> signingSteps.IndexOf(value, StringComparison.Ordinal))
-     |> List.pairwise |> List.forall (fun (first, second) -> first >= 0 && first < second))
-check "binary signing uses only the isolated first-party directory"
-    (signingSteps.Contains("FolderPath: $(Build.ArtifactStagingDirectory)/drop.signing")
-     && signingSteps.Contains("Pattern: '*.dll'") && not (signingSteps.Contains("**/")))
-check "NuGet signing operates only on the already-packed NuGet directory"
-    (signingSteps.Contains("FolderPath: $(Build.ArtifactStagingDirectory)/drop/nuget")
-     && signingSteps.Contains("Pattern: '*.nupkg'"))
-check "official signing cannot fall back to unsigned CI"
-    (not (signingSteps.Contains("build.fsx -t ci") || signingSteps.Contains("continueOnError:")))
-check "release cannot authenticate dependency acquisition"
-    (not (release.Contains("NuGetAuthenticate@") || release.Contains("NUGET_RESTORE_SERVICE_CONNECTION")))
-
-check "official trusted template"
-    (yaml.Contains("template: v1/1ES.Official.PipelineTemplate.yml@1esPipelines"))
-check "unofficial PR template"
-    (prYaml.Contains("template: v1/1ES.Unofficial.PipelineTemplate.yml@1esPipelines"))
-for name, text in ["trusted", yaml; "PR", prYaml] do
-    check $"{name} approved template repository"
-        (text.Contains("repository: 1esPipelines\n    type: git")
-         && text.Contains("name: 1ESPipelineTemplates/1ESPipelineTemplates")
-         && text.Contains("ref: refs/tags/release"))
-    check $"{name} stages are nested under extends parameters"
-        (text.Contains("extends:\n  template:")
-         && text.Contains("\n  parameters:\n")
-         && text.Contains("\n    stages:\n")
-         && not (text.Contains("\nstages:")))
-    check $"{name} shares only build stage"
-        (text.Contains("- template: /.pipelines/build.yml@self"))
-    check $"{name} explicit Windows pool and source analysis"
-        (text.Contains("\n    pool:\n      name: $(")
-         && text.Contains("\n      image: $(")
-         && text.Contains("\n      os: windows")
-         && text.Contains("sourceAnalysisPool:\n        name: $(")
-         && text.Contains("\n        image: $(")
-         && text.Contains("\n        os: windows"))
-    check $"{name} no copied Management resources"
-        (not (text.Contains("avs-management-") || text.Contains("Scripting Metadata")))
-
-check "PR has no CI trigger" (prYaml.Contains("\ntrigger: none\n"))
-check "PR targets master and skips drafts"
-    (prYaml.Contains("\npr:\n  autoCancel: true\n  drafts: false\n  branches:\n    include:\n    - master"))
-check "trusted definition disables PRs" (yaml.Contains("\npr: none\n"))
-check "trusted triggers master only, never tags"
-    (yaml.Contains("trigger:\n  branches:\n    include:\n    - master")
-     && not (yaml.Contains("startsWith(variables['Build.SourceBranch'], 'refs/tags/')")
-             || yaml.Contains("\n  tags:")))
-check "trusted build excludes untrusted invocation"
-    (yaml.Contains("condition: >-\n          and(succeeded(),")
-     && yaml.Contains("in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Manual')"))
-for forbidden in
-    ["AzureCLI@"; "azureSubscription:"; "NUGET_REPO_KEY"; "publishFeedCredentials:"; "- group:"; "environment:";
-     "publishPackage"; "TRUSTED_"; "stage: Integration"; "stage: Release"] do
-    check $"PR/shared build cannot reference {forbidden}"
-        (not (prYaml.Contains forbidden || buildYaml.Contains forbidden))
-
-check "governed artifact output"
-    (buildYaml.Contains("templateContext:\n      outputs:\n      - output: pipelineArtifact")
-     && buildYaml.Contains("artifactName: drop")
-     && buildYaml.Contains("targetPath: $(Build.ArtifactStagingDirectory)/drop"))
-check "no direct artifact publisher"
-    (not (combinedYaml.Contains("- publish:") || combinedYaml.Contains("PublishPipelineArtifact@")))
-check "no SDL or signing bypass"
-    (not (combinedYaml.Contains("skipSDL:") || combinedYaml.Contains("enabled: false")
-          || combinedYaml.Contains("isProduction: false") || combinedYaml.Contains("sbomEnabled: false")))
-check "official signing validation explicitly required"
-    (yaml.Contains("codeSignValidation:\n        enabled: true\n        break: true"))
-check "integration verifies ancestry before Azure login"
-    (integration.IndexOf("check-trust", StringComparison.Ordinal) >= 0
-     && integration.IndexOf("check-trust", StringComparison.Ordinal)
-        < integration.IndexOf("task: AzureCLI@2", StringComparison.Ordinal))
-check "integration uses current drop"
-    (integration.Contains("download: current\n          artifact: drop"))
-check "Azure login does not export credentials"
-    (integration.Contains("addSpnToEnvironment: false") && integration.Contains("useGlobalConfig: false"))
-check "release compiled only with explicit opt-in"
-    (yaml.Contains("    - ${{ if eq(parameters.publishPackage, true) }}:"))
-check "release depends on both build and integration"
-    (release.Contains("dependsOn:\n        - Build\n        - Integration"))
-check "release is a production governed job"
-    (release.Contains("templateContext:\n            type: releaseJob\n            isProduction: true"))
-check "release consumes same-run governed input"
-    (release.Contains("input: pipelineArtifact\n              artifactName: drop\n              buildType: current")
-     && release.Contains("targetPath: $(Pipeline.Workspace)/drop"))
-check "release has no checkout or replacement download"
-    (release.Contains("checkout: none") && not (release.Contains("checkout: self"))
-     && not (release.Contains("download:")))
-check "release uses artifact tools and SDK pin"
-    (release.Contains("workingDirectory: $(Pipeline.Workspace)/drop")
-     && release.Contains("dotnet fsi build.fsx -t publish")
-     && release.Contains("ARTIFACT_DIRECTORY: $(Pipeline.Workspace)/drop"))
-check "release cannot rebuild or restore"
-    (not (release.Contains(" build ") || release.Contains(" pack ") || release.Contains(" restore ")))
-check "release credentials belong only to the governed task"
-    (release.Contains("task: 1ES.PublishNuGet@1")
-     && release.Contains("publishFeedCredentials: $(NUGET_PUBLISH_SERVICE_CONNECTION)")
-     && not (combinedYaml.Contains("NUGET_REPO_KEY") || integration.Contains("publishFeedCredentials:")))
-check "governed publisher uses only the validated package folder"
-    (release.Contains("packagesToPush: '$(Pipeline.Workspace)/drop/nuget/*.nupkg'")
-     && release.Contains("packageParentPath: $(Pipeline.Workspace)/drop/nuget")
-     && release.IndexOf("build.fsx -t publish", StringComparison.Ordinal)
-        < release.IndexOf("task: 1ES.PublishNuGet@1", StringComparison.Ordinal))
-check "governed publisher uses installed dotnet and external NuGet connection"
-    (release.Contains("useDotNetTask: true") && release.Contains("nuGetFeedType: external")
-     && not (release.Contains("allowPackageConflicts: true") || release.Contains("NuGetToolInstaller@")))
-check "Actions Azure workflow retired" (not (File.Exists(Path.Combine(root, ".github/workflows/azure.datatypechannels.asb.yml"))))
-check "release default is off" (yaml.Contains("default: false"))
-check "manual release condition" (yaml.Contains("eq(variables['Build.Reason'], 'Manual')"))
-check "release requires protected master" (release.Contains("eq(variables['Build.SourceBranch'], 'refs/heads/master')"))
-check "production branch validation is requested" (yaml.Contains("branchValidation: enforceInReleaseJobs"))
-check "SBOM generation is explicit" (yaml.Contains("sbom:\n        enabled: true"))
-check "SBOM validation is explicit"
-    (yaml.Contains("sbom:\n        enabled: true\n        validate: true"))
-check "SBOM generation fails closed"
-    (yaml.Contains("validate: true\n        continueOnError: false"))
-// 1ES release 77ca3ebb: only explicit false rejects missing inventory; omission/true are advisory.
-let strictSbomInventory text =
-    let flags = section "    featureFlags:" "\n    pool:" text
-    flags.Split('\n') |> Array.contains "      sbomValidatorIgnoreMissing: false"
-let sbomFlagFixture value =
-    "    featureFlags:\n" + value + "    pool:\n"
-check "unset SBOM inventory flag does not satisfy release policy"
-    (not (strictSbomInventory (sbomFlagFixture "")))
-check "ignore-missing true does not satisfy release policy"
-    (not (strictSbomInventory (sbomFlagFixture "      sbomValidatorIgnoreMissing: true\n")))
-check "ignore-missing false satisfies release policy"
-    (strictSbomInventory (sbomFlagFixture "      sbomValidatorIgnoreMissing: false\n"))
-check "production input explicitly selects strict SBOM inventory validation"
-    (strictSbomInventory yaml)
-check "successful integration required" (yaml.Contains("eq(dependencies.Integration.result, 'Succeeded')"))
-check "no missing-test success" (yaml.Contains("failTaskOnMissingResultsFile: true"))
-check "release approval environment" (yaml.Contains("environment: DatatypeChannels-ASB-Release"))
-// Line-based scan: a step ends at the next line indented no deeper than its "- task:" dash.
-let sdkInstallers (text: string) =
+// A block is its header line plus the following blank or more deeply indented lines,
+// including a key's compact sequence items written at the key's own indentation.
+let blocksWhere (isHeader: string -> bool) (text: string) =
     let lines = text.Split('\n')
-    let indent (line: string) = line.Length - line.TrimStart().Length
-    let isComment (line: string) = line.TrimStart().StartsWith("#")
+    let isItem (line: string) = line.TrimStart().StartsWith("- ")
+    let within (header: string) (line: string) =
+        String.IsNullOrWhiteSpace line || indent line > indent header
+        || (indent line = indent header && isItem line && not (isItem header))
     lines
     |> Array.indexed
-    |> Array.filter (fun (_, line) -> line.TrimStart() = "- task: UseDotNet@2")
-    |> Array.map (fun (start, task) ->
-        let inputs = lines[start + 1 ..] |> Array.takeWhile (fun line -> indent line > indent task)
-        let comment = lines[.. start - 1] |> Array.rev |> Array.takeWhile isComment |> Array.rev
-        String.concat "\n" comment, String.concat "\n" (Array.append [| task |] inputs))
-let pinsSdkOutsideGlobalJson (step: string) =
-    step.Contains("includePreviewVersions: true")
-    || step.Split('\n') |> Array.exists (fun line -> line.TrimStart().StartsWith("version:"))
+    |> Array.filter (fun (_, line) -> isHeader (line.TrimStart()))
+    |> Array.map (fun (start, header) ->
+        let body =
+            lines[start + 1 ..] |> Array.takeWhile (within header)
+            |> Array.rev |> Array.skipWhile String.IsNullOrWhiteSpace |> Array.rev
+        start, String.concat "\n" (Array.append [| header |] body))
+
+let blocks header text = blocksWhere ((=) header) text |> Array.map snd
+let single header text = match blocks header text with [| block |] -> block | _ -> ""
+let shape (block: string) = block.Split('\n') |> Array.map (fun line -> line.Trim()) |> Array.toList
+let hasLines (expected: string list) block = expected |> List.forall (fun line -> List.contains line (shape block))
+let isStep (line: string) =
+    [ "- powershell:"; "- pwsh:"; "- script:"; "- bash:"; "- task:"; "- checkout:" ]
+    |> List.exists (fun header -> line.StartsWith(header, StringComparison.Ordinal))
+let fsiSteps text =
+    blocksWhere isStep text |> Array.map snd |> Array.filter (fun step -> step.Contains("dotnet fsi build.fsx"))
 let precedes (first: string) (second: string) (text: string) =
     let firstIndex = text.IndexOf(first, StringComparison.Ordinal)
     firstIndex >= 0 && firstIndex < text.IndexOf(second, StringComparison.Ordinal)
-for name, text in [ "shared build", buildYaml; "integration", integration; "release", release ] do
-    let installer = match sdkInstallers text with [| single |] -> Some single | _ -> None
+let inOrder markers text = markers |> List.pairwise |> List.forall (fun (first, second) -> precedes first second text)
+let occurrences (token: string) (text: string) = text.Split(token).Length - 1
+
+let buildStage = single "- stage: build" official
+let buildJob = single "- job: build" buildStage
+let integration = single "- stage: integration" official
+let integrationJob = single "- job: integration" integration
+let release = single "- stage: release" official
+
+check "official extends the OneBranch governed cross-platform template"
+    (official.Contains("extends:\n  template: v2/OneBranch.Official.CrossPlat.yml@templates\n  parameters:\n")
+     && official.Contains("- repository: templates\n    type: git\n    name: OneBranch.Pipelines/GovernedTemplates\n"))
+check "official stages are nested under extends parameters"
+    (official.Contains("\n    stages:\n") && not (official.Contains("\nstages:")))
+check "official declares the NonAzure release category"
+    (official.Contains("\n  parameters:\n    release:\n      category: NonAzure\n"))
+check "official does not reuse the PR build stage"
+    (official.Length > 0 && not (official.Contains("build.yml@self")))
+check "trusted definition disables PRs" (official.Contains("\npr: none\n"))
+check "trusted triggers master only, never tags"
+    (shape (single "trigger:" official) = ["trigger:"; "branches:"; "include:"; "- master"]
+     && not (official.Contains("refs/tags/") || official.Contains("\n  tags:")))
+check "release default is off"
+    (single "- name: publishPackage" official |> hasLines ["type: boolean"; "default: false"])
+for token in [ "EsrpCodeSigning"; "1ES.Official.PipelineTemplate"; "NuGetAuthenticate@"; "ESRP_" ] do
+    check $"no pipeline file references {token}"
+        (pipelineFiles.Length > 0 && pipelineFiles |> Array.forall (fun text -> not (text.Contains token)))
+
+check "official build job runs on the OneBranch Windows pool"
+    (shape (single "pool:" buildJob) = ["pool:"; "type: windows"])
+let binarySigning, packageSigning =
+    match blocks "- task: onebranch.pipeline.signing@1" buildJob with
+    | [| binaries; package |] -> binaries, package
+    | _ -> "", ""
+// The internal_azure_service profile is the silent fallback for a misspelled signing profile.
+check "official build has exactly two OneBranch signing tasks, both in the build job"
+    (binarySigning <> "" && occurrences "onebranch.pipeline.signing@" official = 2
+     && pipelineFiles |> Array.forall (fun text -> not (text.Contains("internal_azure_service"))))
+check "DLL signing uses the external_distribution profile on isolated first-party inputs"
+    (binarySigning |> hasLines
+        [ "command: sign"; "signing_profile: external_distribution"; "files_to_sign: '*.dll'"
+          @"search_root: $(Build.SourcesDirectory)\out\drop.signing" ])
+check "NuGet signing uses CP-401405 on the packed NuGet directory only"
+    (packageSigning |> hasLines
+        [ "command: sign"; "cp_code: CP-401405"; "files_to_sign: '*.nupkg'"
+          @"search_root: $(Build.SourcesDirectory)\out\drop\nuget" ])
+check "official build has native DLL and NuGet signing boundaries"
+    (binarySigning <> ""
+     && inOrder [ "dotnet fsi build.fsx -t official-compile"; binarySigning
+                  "dotnet fsi build.fsx -t official-pack"; packageSigning
+                  "dotnet fsi build.fsx -t official-stage" ] buildJob)
+// build.fsx signs ARTIFACT_DIRECTORY + ".signing" and packs into ARTIFACT_DIRECTORY\nuget.
+check "signing roots derive from the build artifact directory"
+    (buildJob |> hasLines [ @"ob_outputDirectory: $(Build.SourcesDirectory)\out\drop" ]
+     && fsiSteps buildJob |> Array.length = 3
+     && fsiSteps buildJob |> Array.forall (hasLines [ "ARTIFACT_DIRECTORY: $(ob_outputDirectory)" ]))
+check "official compile maps the external CHECK_DIRECTORY"
+    (fsiSteps buildJob |> Array.exists (fun step ->
+        step.Contains("-t official-compile")
+        && hasLines [ @"CHECK_DIRECTORY: $(Agent.TempDirectory)\pipeline-contracts" ] step))
+// check-trust reads only Build.* trust variables and Git ancestry, never the artifact.
+let artifactSteps = fsiSteps official |> Array.filter (fun step -> not (step.Contains("-t check-trust")))
+check "every official artifact step maps ARTIFACT_DIRECTORY"
+    (artifactSteps.Length = 5 && fsiSteps official |> Array.length = 6
+     && artifactSteps |> Array.forall (fun step -> step.Contains("ARTIFACT_DIRECTORY: ")))
+check "integration and release read the downloaded drop"
+    ([ integrationJob, "-t integration"; release, "-t publish" ]
+     |> List.forall (fun (text, target) ->
+        fsiSteps text |> Array.exists (fun step ->
+            step.Contains target && hasLines [ @"ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop" ] step)))
+check "official signing cannot fall back to unsigned CI"
+    (binarySigning <> "" && not (official.Contains("build.fsx -t ci") || official.Contains("continueOnError:")))
+
+let trustedConditions =
+    [ "and(succeeded(),"; "eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB')"
+      "in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Manual')"
+      "eq(variables['Build.SourceBranch'], 'refs/heads/master')" ]
+for name, stage in [ "build", buildStage; "integration", integration ] do
+    let condition = single "condition: >-" stage
+    check $"{name} stage requires trusted repository, reason and master"
+        (trustedConditions |> List.forall (fun term -> condition.Contains term))
+
+check "integration job runs on the OneBranch Windows pool"
+    (shape (single "pool:" integrationJob) = ["pool:"; "type: windows"])
+check "integration checks out full history without persisted credentials"
+    (single "- checkout: self" integrationJob |> hasLines [ "fetchDepth: 0"; "persistCredentials: false" ])
+let azureLogin = single "- task: AzureCLI@2" integrationJob
+let download = single "- task: DownloadPipelineArtifact@2" integrationJob
+check "integration verifies ancestry before Azure login"
+    (azureLogin <> "" && inOrder [ "dotnet fsi build.fsx -t check-trust"; azureLogin ] integrationJob)
+check "integration uses current drop"
+    (download |> hasLines
+        [ "buildType: current"; "artifactName: drop_build_build"; @"targetPath: $(Pipeline.Workspace)\drop" ]
+     && inOrder [ download; azureLogin ] integrationJob)
+check "Azure login does not export credentials"
+    (azureLogin |> hasLines [ "addSpnToEnvironment: false"; "useGlobalConfig: false"; "scriptType: ps" ])
+check "Azure connection is used only by integration"
+    (occurrences "azureSubscription:" official = 1 && azureLogin.Contains("azureSubscription:"))
+check "integration invokes the artifact graph" (azureLogin.Contains("dotnet fsi build.fsx -t integration"))
+check "no missing-test success"
+    (single "- task: PublishTestResults@2" integrationJob |> hasLines [ "failTaskOnMissingResultsFile: true" ])
+
+check "release compiled only with explicit opt-in"
+    (release <> "" && occurrences "- stage: release" official = 1
+     && (single "- ${{ if eq(parameters.publishPackage, true) }}:" official).Contains(release))
+check "release depends on both build and integration"
+    (shape (single "dependsOn:" release) = ["dependsOn:"; "- build"; "- integration"])
+let releaseCondition = single "condition: >-" release
+check "release requires successful integration on a manual master run"
+    ([ "eq(dependencies.integration.result, 'Succeeded')"; "eq(variables['Build.Reason'], 'Manual')"
+       "eq(variables['Build.SourceBranch'], 'refs/heads/master')"
+       "eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB')" ]
+     |> List.forall (fun term -> releaseCondition.Contains term))
+check "release targets the Production release environment"
+    (release |> hasLines [ "ob_release_environment: Production" ])
+// Environment approvals and checks apply only when OneBranch runs release as a deployment job.
+check "release stage runs as a deployment job gated by the release environment"
+    (single "variables:" release
+     |> hasLines [ "ob_release_usedeploymentjob: true"; "ob_deploymentjob_environment: DatatypeChannels-ASB-Release" ])
+check "release job runs on the OneBranch Windows release pool"
+    (shape (single "pool:" release) = ["pool:"; "type: release"; "os: windows"])
+check "release consumes same-run governed input"
+    (single "- input: pipelineArtifact" release
+     |> hasLines [ "artifactName: drop_build_build"; @"path: $(Pipeline.Workspace)\drop" ])
+check "release has no checkout or replacement download"
+    (release <> ""
+     && not (release.Contains("checkout: self") || release.Contains("DownloadPipelineArtifact@")
+             || release.Contains("download:")))
+check "release uses artifact tools"
+    (fsiSteps release |> Array.exists (fun step ->
+        step.Contains("-t publish") && hasLines [ @"workingDirectory: $(Pipeline.Workspace)\drop" ] step))
+check "release cannot rebuild or restore"
+    (release <> ""
+     && not (release.Contains(" build ") || release.Contains(" pack ") || release.Contains(" restore ")))
+check "release maps successful stage prerequisite"
+    (fsiSteps release |> Array.exists (hasLines [ "INTEGRATION_SUCCEEDED: 'true'"; "RELEASE_REQUESTED: 'true'" ]))
+let push = single "- task: DotNetCoreCLI@2" release
+check "governed push follows artifact validation"
+    (push <> "" && inOrder [ "dotnet fsi build.fsx -t publish"; push ] release)
+check "governed push uses only the validated package folder and external NuGet connection"
+    (push |> hasLines
+        [ "command: push"; "nuGetFeedType: external"; "publishFeedCredentials: DatatypeChannels-ASB-NuGetOrg"
+          @"packagesToPush: $(Pipeline.Workspace)\drop\nuget\*.nupkg" ])
+check "release credentials belong only to the governed task"
+    (occurrences "publishFeedCredentials:" combinedYaml = 1 && push.Contains("publishFeedCredentials:"))
+for token in [ "nuget push"; "--api-key"; "NUGET_API_KEY"; "NUGET_REPO_KEY"; "allowPackageConflicts"; "--skip-duplicate" ] do
+    check $"governed release has no raw or conflict-tolerant publication via {token}"
+        (push <> "" && not (combinedYaml.Contains(token, StringComparison.OrdinalIgnoreCase)))
+
+// The owner's approval is the contiguous comment run immediately above each installer.
+let sdkInstallers (text: string) =
+    let lines = text.Split('\n')
+    let isComment (line: string) = line.TrimStart().StartsWith("#")
+    blocksWhere ((=) "- task: UseDotNet@2") text
+    |> Array.map (fun (start, step) ->
+        let comment = lines[.. start - 1] |> Array.rev |> Array.takeWhile isComment |> Array.rev
+        String.concat "\n" comment, step)
+let pinsSdkOutsideGlobalJson (step: string) =
+    step.Contains("includePreviewVersions: true")
+    || step.Split('\n') |> Array.exists (fun line -> line.TrimStart().StartsWith("version:"))
+for name, text in
+    [ "PR shared build", buildYaml; "official build", buildJob
+      "integration", integrationJob; "release", release ] do
+    let installer = match sdkInstallers text with [| found |] -> Some found | _ -> None
     check $"{name} installs the SDK pinned by global.json"
         (installer |> Option.exists (fun (_, step) ->
-            step.Contains("packageType: sdk") && step.Contains("useGlobalJson: true")))
+            step.Contains("packageType: sdk") && step.Contains("useGlobalJson: true")
+            && not (pinsSdkOutsideGlobalJson step)))
     check $"{name} SDK download carries the owner approval warning"
         (installer |> Option.exists (fun (comment, _) ->
             comment.Contains("WARNING: Runtime SDK download, approved by the repository owner")))
     check $"{name} installs the SDK before its first FSI invocation"
         (precedes "task: UseDotNet@2" "dotnet fsi build.fsx" text)
-for name, text in [ "shared build", buildYaml; "integration", integration ] do
-    check $"{name} installs the SDK before restore authentication"
-        (precedes "task: UseDotNet@2" "task: NuGetAuthenticate@1" text)
-let allSdkInstallers = sdkInstallers combinedYaml
-check "SDK version is pinned only by global.json"
-    (allSdkInstallers.Length = 3
-     && allSdkInstallers.Length = combinedYaml.Split("UseDotNet@").Length - 1
-     && allSdkInstallers |> Array.forall (snd >> pinsSdkOutsideGlobalJson >> not))
 check "release SDK resolves global.json from the drop"
     (sdkInstallers release
-     |> Array.exists (fun (_, step) -> step.Contains("workingDirectory: $(Pipeline.Workspace)/drop")))
+     |> Array.exists (fun (_, step) -> hasLines [ @"workingDirectory: $(Pipeline.Workspace)\drop" ] step))
+let allSdkInstallers = sdkInstallers combinedYaml
+check "SDK version is pinned only by global.json"
+    (allSdkInstallers.Length = 4
+     && allSdkInstallers.Length = occurrences "UseDotNet@" combinedYaml
+     && allSdkInstallers |> Array.forall (snd >> pinsSdkOutsideGlobalJson >> not))
 check "UseDotNet@2 is the only tool installer"
-    (allSdkInstallers.Length = 3
+    (allSdkInstallers.Length = 4
      && not ([ "NuGetToolInstaller@"; "UsePythonVersion@"; "UseNode@"; "NodeTool@"
                "curl "; "wget "; "Invoke-WebRequest"; "dotnet-install" ]
              |> List.exists (fun installer -> combinedYaml.Contains installer)))
+check "official scripts run on Windows PowerShell"
+    (fsiSteps official |> Array.length = 6
+     && fsiSteps official |> Array.forall (fun step ->
+        step.TrimStart().StartsWith("- powershell: |")
+        || (step.TrimStart().StartsWith("- task: AzureCLI@2") && hasLines [ "scriptType: ps" ] step))
+     && not (official.Contains("- script:") || official.Contains("- bash:"))
+     && pipelineFiles |> Array.forall (fun text -> not (text.Contains("pwsh") || text.Contains("scriptType: pscore"))))
+
+check "unofficial PR template"
+    (prYaml.Contains("template: v1/1ES.Unofficial.PipelineTemplate.yml@1esPipelines"))
+check "PR approved template repository"
+    (prYaml.Contains("repository: 1esPipelines\n    type: git")
+     && prYaml.Contains("name: 1ESPipelineTemplates/1ESPipelineTemplates")
+     && prYaml.Contains("ref: refs/tags/release"))
+check "PR stages are nested under extends parameters"
+    (prYaml.Contains("extends:\n  template:")
+     && prYaml.Contains("\n  parameters:\n")
+     && prYaml.Contains("\n    stages:\n")
+     && not (prYaml.Contains("\nstages:")))
+check "PR shares only build stage" (prYaml.Contains("- template: /.pipelines/build.yml@self"))
+let sourceAnalysisPool =
+    [ "sourceAnalysisPool:"; "name: $(PR_SOURCE_ANALYSIS_POOL_NAME)"
+      "image: $(PR_SOURCE_ANALYSIS_POOL_IMAGE)"; "os: windows" ]
+check "PR builds on the Linux pool; source analysis stays on Windows"
+    (shape (single "pool:" prYaml) = ["pool:"; "name: $(PR_POOL_NAME)"; "image: $(PR_POOL_IMAGE)"; "os: linux"]
+     && shape (single "sourceAnalysisPool:" prYaml) = sourceAnalysisPool)
+for name, text in ["trusted", official; "PR", prYaml] do
+    check $"{name} no copied Management resources"
+        (text.Length > 0 && not (text.Contains("avs-management-") || text.Contains("Scripting Metadata")))
+
+check "PR has no CI trigger" (prYaml.Contains("\ntrigger: none\n"))
+check "PR targets master and skips drafts"
+    (prYaml.Contains("\npr:\n  autoCancel: true\n  drafts: false\n  branches:\n    include:\n    - master"))
+for forbidden in
+    [ "AzureCLI@"; "azureSubscription:"; "NUGET_REPO_KEY"; "publishFeedCredentials:"; "- group:"; "environment:"
+      "publishPackage"; "TRUSTED_"; "NuGetAuthenticate@"; "onebranch.pipeline.signing"
+      "stage: integration"; "stage: release" ] do
+    check $"PR/shared build cannot reference {forbidden}"
+        (not (prYaml.Contains(forbidden, StringComparison.OrdinalIgnoreCase)
+              || buildYaml.Contains(forbidden, StringComparison.OrdinalIgnoreCase)))
+check "PR build stage is parameterless and shell-neutral"
+    (buildYaml.Length > 0
+     && not (buildYaml.Contains("parameters:") || buildYaml.Contains("powershell:") || buildYaml.Contains("pwsh")))
+check "shared build invokes the CI graph"
+    (single "- script: dotnet fsi build.fsx -t ci" buildYaml
+     |> hasLines [ "ARTIFACT_DIRECTORY: $(Build.ArtifactStagingDirectory)/drop"
+                   "CHECK_DIRECTORY: $(Agent.TempDirectory)/pipeline-contracts" ]
+     && not (buildYaml.Contains("dotnet fsi tests/")))
+check "governed artifact output"
+    (buildYaml.Contains("templateContext:\n      outputs:\n      - output: pipelineArtifact")
+     && buildYaml.Contains("artifactName: drop")
+     && buildYaml.Contains("targetPath: $(Build.ArtifactStagingDirectory)/drop"))
 check "PR inherits the SDK installer from the shared build"
     (prYaml.Contains("- template: /.pipelines/build.yml@self")
      && not (prYaml.Contains("UseDotNet@")) && sdkInstallers buildYaml |> Array.isEmpty |> not)
-check "pipeline scripts run on Windows PowerShell"
-    (buildYaml.Contains("- powershell: |") && integration.Contains("- powershell: |")
-     && release.Contains("- powershell: |") && integration.Contains("scriptType: ps\n")
-     && not (combinedYaml.Contains("- pwsh:") || combinedYaml.Contains("pwsh: true")
-             || combinedYaml.Contains("scriptType: pscore")))
+
+check "no direct artifact publisher"
+    (not (combinedYaml.Contains("- publish:") || combinedYaml.Contains("PublishPipelineArtifact@")))
+check "no SDL or signing bypass"
+    (not (combinedYaml.Contains("skipSDL:") || combinedYaml.Contains("enabled: false")
+          || combinedYaml.Contains("isProduction: false") || combinedYaml.Contains("sbomEnabled: false")))
 check "no GitHub identity"
     (not (combinedYaml.Contains("AZURE_CLIENT_ID") || combinedYaml.Contains("id-token")))
+check "shared logic exports no raw token" (not (combinedYaml.Contains("System.AccessToken")))
 check "only build.fsx orchestrates the build"
     (not (File.Exists(Path.Combine(root, "eng/RunPipeline.fsx")))
      && not (File.Exists(Path.Combine(root, "eng/Pipeline.fsx")))
      && not (combinedYaml.Contains("RunPipeline.fsx")))
-check "shared build invokes the CI graph"
-    (buildYaml.Contains("dotnet fsi build.fsx -t ci")
-     && not (buildYaml.Contains("dotnet fsi tests/")))
-check "integration invokes the artifact graph" (integration.Contains("dotnet fsi build.fsx -t integration"))
-check "release maps successful stage prerequisite" (release.Contains("INTEGRATION_SUCCEEDED: 'true'"))
-let buildSource = File.ReadAllText(Path.Combine(root, "build.fsx"))
+check "Actions Azure workflow retired" (not (File.Exists(Path.Combine(root, ".github/workflows/azure.datatypechannels.asb.yml"))))
+
+let buildSource = readText "build.fsx"
 check "CI restore explicitly consumes repository config"
     (buildSource.Contains("""["restore"; Pipeline.solution; "--configfile"; Pipeline.nugetConfig]"""))
 check "both pack paths forbid rebuild and restore"
@@ -725,14 +765,17 @@ check "Authenticode verification runs on Windows PowerShell"
     (buildSource.Contains("run root \"powershell\"") && not (buildSource.Contains("\"pwsh\"")))
 check "Authenticode verifier ignores an inherited PowerShell 7 module path"
     (buildSource.Contains(@"Import-Module -Name (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security')"))
+check "Authenticode verifier requires the external_distribution Microsoft Corporation signer"
+    (buildSource.Contains("$signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporation,'"))
+check "signing preflight fails fast off the Windows image"
+    (buildSource.Contains("    Pipeline.Signing.assertTrusted ()\n    Pipeline.Signing.assertWindows ()\n"))
+for token in [ "ESRP"; "requireConfiguration"; "NUGET_PUBLISH_SERVICE_CONNECTION"; "1ES.PublishNuGet" ] do
+    check $"build.fsx no longer references {token}" (not (buildSource.Contains token))
 check "local FAKE restore explicitly consumes repository config"
     (buildSource.Contains("ConfigFile = Some Pipeline.nugetConfig"))
 check "no pipeline source override or FSI feed injection"
     (not (buildSource.Contains("NUGET_RESTORE_SOURCE") || combinedYaml.Contains("NUGET_RESTORE_SOURCE")
           || buildSource.Contains("\"--source\"") || buildSource.Contains("#i \"nuget:")))
-check "PR does not request feed credentials and shared logic exports no raw token"
-    (not (prYaml.Contains("NuGetAuthenticate@") || prYaml.Contains("NUGET_RESTORE_SERVICE_CONNECTION")
-          || buildYaml.Contains("System.AccessToken")))
 check "no raw publisher or key lookup is hidden in the script"
     (not (buildSource.Contains("\"nuget\"; \"push\"") || buildSource.Contains("NUGET_REPO_KEY")))
 printfn "%d checks passed" count

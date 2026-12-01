@@ -1,0 +1,200 @@
+# Trusted official build, signing, integration and release (msazure/One, OneBranch).
+# PR validation runs in avs-oss (azure-pipelines-pr.yml). Setup: docs/azure-pipelines.md.
+parameters:
+- name: publishPackage
+  displayName: Release this run's tested package to nuget.org (manual master runs only)
+  type: boolean
+  default: false
+
+trigger:
+  branches:
+    include:
+    - master
+
+pr: none
+
+variables:
+  PACKAGE_PATCH_OFFSET: '0'
+  WindowsContainerImage: onebranch.azurecr.io/windows/ltsc2022/vse2022:latest
+
+resources:
+  repositories:
+  - repository: templates
+    type: git
+    name: OneBranch.Pipelines/GovernedTemplates
+    ref: refs/heads/main
+
+extends:
+  template: v2/OneBranch.Official.CrossPlat.yml@templates
+  parameters:
+    release:
+      category: NonAzure
+    stages:
+    - stage: build
+      displayName: Build, sign and package
+      condition: >-
+        and(succeeded(),
+            eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+            in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+      jobs:
+      - job: build
+        pool:
+          type: windows
+        variables:
+          # Signing inputs go to the sibling out\drop.signing, outside the uploaded artifact.
+          ob_outputDirectory: $(Build.SourcesDirectory)\out\drop
+        steps:
+        # WARNING: Runtime SDK download, approved by the repository owner; pinned by global.json.
+        - task: UseDotNet@2
+          displayName: Install the .NET SDK pinned by global.json
+          inputs:
+            packageType: sdk
+            useGlobalJson: true
+        - powershell: |
+            dotnet fsi build.fsx -t official-compile
+            exit $LASTEXITCODE
+          displayName: Compile and isolate first-party signing inputs
+          env:
+            ARTIFACT_DIRECTORY: $(ob_outputDirectory)
+            CHECK_DIRECTORY: $(Agent.TempDirectory)\pipeline-contracts
+        - task: onebranch.pipeline.signing@1
+          displayName: Sign first-party DLLs for external distribution
+          inputs:
+            command: sign
+            signing_profile: external_distribution
+            files_to_sign: '*.dll'
+            search_root: $(Build.SourcesDirectory)\out\drop.signing
+        - powershell: |
+            dotnet fsi build.fsx -t official-pack
+            exit $LASTEXITCODE
+          displayName: Verify signed DLLs and pack without rebuilding
+          env:
+            ARTIFACT_DIRECTORY: $(ob_outputDirectory)
+        - task: onebranch.pipeline.signing@1
+          displayName: Sign the NuGet package
+          inputs:
+            command: sign
+            cp_code: CP-401405
+            files_to_sign: '*.nupkg'
+            search_root: $(Build.SourcesDirectory)\out\drop\nuget
+        - powershell: |
+            dotnet fsi build.fsx -t official-stage
+            exit $LASTEXITCODE
+          displayName: Verify final signatures and stage the immutable artifact
+          env:
+            ARTIFACT_DIRECTORY: $(ob_outputDirectory)
+
+    - stage: integration
+      displayName: Integration
+      dependsOn: build
+      lockBehavior: sequential
+      condition: >-
+        and(succeeded(),
+            eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+            in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+      jobs:
+      - job: integration
+        pool:
+          type: windows
+        variables:
+          ob_outputDirectory: $(Build.SourcesDirectory)\out\integration
+        steps:
+        - checkout: self
+          clean: true
+          fetchDepth: 0
+          persistCredentials: false
+        # WARNING: Runtime SDK download, approved by the repository owner; pinned by global.json.
+        - task: UseDotNet@2
+          displayName: Install the .NET SDK pinned by global.json
+          inputs:
+            packageType: sdk
+            useGlobalJson: true
+        - powershell: |
+            dotnet fsi build.fsx -t check-trust
+            exit $LASTEXITCODE
+          displayName: Require code already on master before Azure login
+        - task: DownloadPipelineArtifact@2
+          displayName: Download this run's signed drop
+          inputs:
+            buildType: current
+            artifactName: drop_build_build
+            targetPath: $(Pipeline.Workspace)\drop
+        - task: AzureCLI@2
+          displayName: Test against the existing Service Bus namespace
+          inputs:
+            azureSubscription: DatatypeChannels-ASB-Integration
+            scriptType: ps
+            scriptLocation: inlineScript
+            addSpnToEnvironment: false
+            useGlobalConfig: false
+            visibleAzLogin: false
+            inlineScript: |
+              dotnet fsi build.fsx -t integration
+              exit $LASTEXITCODE
+          env:
+            ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop
+            SERVICE_BUS_NAMESPACE: $(SERVICE_BUS_NAMESPACE)
+        - task: PublishTestResults@2
+          condition: succeededOrFailed()
+          inputs:
+            testResultsFormat: VSTest
+            testResultsFiles: '$(Pipeline.Workspace)\drop\results\*.trx'
+            failTaskOnFailedTests: true
+            failTaskOnFailureToPublishResults: true
+            failTaskOnMissingResultsFile: true
+
+    - ${{ if eq(parameters.publishPackage, true) }}:
+      - stage: release
+        displayName: Release to nuget.org
+        dependsOn:
+        - build
+        - integration
+        condition: >-
+          and(succeeded(),
+              eq(dependencies.integration.result, 'Succeeded'),
+              eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+              eq(variables['Build.Reason'], 'Manual'),
+              eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+        variables:
+          ob_release_environment: Production
+          # OneBranch applies the environment's approvals and checks only to deployment jobs.
+          ob_release_usedeploymentjob: true
+          ob_deploymentjob_environment: DatatypeChannels-ASB-Release
+        jobs:
+        - job: publish
+          pool:
+            type: release
+            os: windows
+          templateContext:
+            inputs:
+            - input: pipelineArtifact
+              artifactName: drop_build_build
+              path: $(Pipeline.Workspace)\drop
+          steps:
+          # WARNING: Runtime SDK download, approved by the repository owner;
+          # pinned by the drop's global.json.
+          - task: UseDotNet@2
+            displayName: Install the .NET SDK pinned by the drop's global.json
+            inputs:
+              packageType: sdk
+              useGlobalJson: true
+              workingDirectory: $(Pipeline.Workspace)\drop
+          - powershell: |
+              dotnet fsi build.fsx -t publish
+              exit $LASTEXITCODE
+            workingDirectory: $(Pipeline.Workspace)\drop
+            displayName: Validate this run's tested, signed package for publication
+            env:
+              ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop
+              # The stage requires integration.result == Succeeded above.
+              INTEGRATION_SUCCEEDED: 'true'
+              RELEASE_REQUESTED: 'true'
+          - task: DotNetCoreCLI@2
+            displayName: Publish the validated package to nuget.org
+            inputs:
+              command: push
+              packagesToPush: $(Pipeline.Workspace)\drop\nuget\*.nupkg
+              nuGetFeedType: external
+              publishFeedCredentials: DatatypeChannels-ASB-NuGetOrg

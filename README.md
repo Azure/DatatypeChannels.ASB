@@ -19,12 +19,10 @@ Small, F#-friendly abstraction layer over Azure Service Bus .NET clients, featur
 Pre-requisites:
 - .NET SDK matching `global.json` (10.0.403 with latest patch in that feature band)
 - Access to the shared `avs-oss/Public/OSS-FSharp-Consumption` feed in
-  `NuGet.config`. Empty-cache solution, FSI and existing tool-manifest restores
-  passed anonymously after authorized upstream caching. New dependency versions
-  must be saved by an authorized trusted pipeline or curator before
-  credential-free PRs can consume them.
-  Release images still require preseeded F# build dependencies. See the
-  [setup guide](docs/azure-pipelines.md#required-administrator-configuration).
+  `NuGet.config`. Saved packages restore anonymously. A new dependency version
+  must first be saved to the feed by a maintainer with Feed and Upstream Reader
+  (Collaborator) on it; CI cannot save packages. See the
+  [dependency feed notes](docs/azure-pipelines.md#dependency-feed).
 - Azure CLI only for explicitly requested local provisioning/integration
 
 Build without Azure access:
@@ -60,31 +58,23 @@ Where
 dotnet fsi build.fsx
 ```
 
-CI uses two 1ES Azure Pipelines definitions: credential-free unofficial PR
-validation (`.pipelines/azure-pipelines-pr.yml`) and official trusted
-integration/package production (`.pipelines/azure-pipelines.yml`). They install
-the `global.json`-pinned SDK with `UseDotNet@2` (an approved runtime download),
-use Windows PowerShell, an existing namespace, and Azure Pipelines
-authentication. Trusted Build now wires native `EsrpCodeSigning@6` DLL and NuGet
-signing between deliberate FAKE target boundaries. ESRP identity, vault,
-certificates, authorized key codes, resource approvals and live 1ES validation
-remain external prerequisites; this is not evidence of production readiness.
-Trusted Build and Integration authenticate dependency resolution with
-`NuGetAuthenticate@1` before FSI. The trusted restore identity requires
-**Feed and Upstream Reader (Collaborator)** permission to save packages from the
-feed's NuGet.org upstream, even though saved packages are public. PR/fork jobs
-must not share that privileged identity or receive the task/connection; their
-approved dependency closure must be anonymously readable.
-The shared stage defaults to unsigned `build.fsx -t ci` for PRs, without signing
-configuration or access. Official builds select `official-compile` → native DLL
-sign/verify → `official-pack` (no rebuild) → native NuGet sign/verify →
-`official-stage` (final signature checks/hash/staging). Only the two first-party
-DLLs are signed; third-party dependencies are not re-signed. Trusted jobs then use
-`check-trust`, `integration`, and `publish` on the same final signed artifact.
+CI uses two Azure Pipelines definitions. Credential-free PR validation
+(`.pipelines/azure-pipelines-pr.yml`, 1ES Unofficial template in `avs-oss/Public`)
+builds on the Azure Linux 3 ARM64 pool and runs unsigned `build.fsx -t ci`. The
+official OneBranch pipeline (`.pipelines/OneBranch.Official.yml` in `msazure/One`)
+runs `official-compile` → OneBranch DLL signing (`external_distribution`) →
+`official-pack` (no rebuild) → OneBranch NuGet signing → `official-stage`, then
+tests that signed artifact against an existing Service Bus namespace with
+`check-trust` and `integration`. Only the two first-party DLLs are signed;
+third-party dependencies are not re-signed. Both install the `global.json`-pinned
+SDK with `UseDotNet@2` (an approved runtime download). Neither pipeline
+authenticates to the dependency feed.
 Release is an explicitly opted-in manual master run, not a Git tag trigger.
-The `publish` target validates signatures and the tested artifact without building or packing;
-the native `1ES.PublishNuGet@1` task performs the actual push through an approved
-NuGet service connection after release approvals.
+The `publish` target validates signatures and the tested artifact without building
+or packing; `DotNetCoreCLI@2` then pushes it to nuget.org through an external
+NuGet service connection after release approval. The official pipeline has not
+run yet, and administrator setup is still required; this is not evidence of
+production readiness.
 Neither definition runs local `init`; `initCI` remains retired and fails closed.
 The default local target is still `test`, which contacts Azure. See the
 [pipeline setup and cutover guide](docs/azure-pipelines.md) for administrator
