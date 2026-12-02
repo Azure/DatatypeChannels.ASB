@@ -514,8 +514,8 @@ check "official declares the NonAzure release category"
 check "official does not reuse the PR build stage"
     (official.Length > 0 && not (official.Contains("build.yml@self")))
 check "trusted definition disables PRs" (official.Contains("\npr: none\n"))
-check "trusted triggers master only, never tags"
-    (shape (single "trigger:" official) = ["trigger:"; "branches:"; "include:"; "- master"]
+check "trusted triggers batched master only, never tags"
+    (shape (single "trigger:" official) = ["trigger:"; "batch: true"; "branches:"; "include:"; "- master"]
      && not (official.Contains("refs/tags/") || official.Contains("\n  tags:")))
 check "release default is off"
     (single "- name: publishPackage" official |> hasLines ["type: boolean"; "default: false"])

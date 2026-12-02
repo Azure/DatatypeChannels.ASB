@@ -95,10 +95,10 @@ stage also requires repository `Azure/DatatypeChannels.ASB` and
 2. **integration** (job `integration`, `lockBehavior: sequential`): checkout with
    `fetchDepth: 0` → `UseDotNet@2` → `build.fsx -t check-trust` (master ancestry,
    before Azure login) → download `drop_build_build` from the current run to
-   `$(Pipeline.Workspace)\drop` → `AzureCLI@2` with connection
-   `DatatypeChannels-ASB-Integration` running `build.fsx -t integration` with
-   `SERVICE_BUS_NAMESPACE` → `PublishTestResults@2`. Missing results, zero tests,
-   failed tests or skipped tests fail integration.
+   `$(Pipeline.Workspace)\drop` → `AzureCLI@2` with the shared connection
+   `ADO-AVS-OSS-Access` running `build.fsx -t integration` against
+   `datatype-channels-ci.servicebus.windows.net` → `PublishTestResults@2`.
+   Missing results, zero tests, failed tests or skipped tests fail integration.
 3. **release** (only when the queue-time parameter `publishPackage` is `true`):
    requires a manual run of `refs/heads/master` and
    `dependencies.integration.result == 'Succeeded'`. It sets
@@ -236,18 +236,20 @@ the `NuGet.config` copied into the drop.
    `/.pipelines/OneBranch.Official.yml`, and save without running. Creating the
    GitHub webhook needs repository **Admin** (Maintain is not enough) or an
    approved admin-authorized GitHub connection.
-2. **Integration connection.** Create the Azure Resource Manager service
-   connection `DatatypeChannels-ASB-Integration` with
-   [workload identity federation][wif], not GitHub federation or a stored client
-   secret. Scope it to the existing disposable test Service Bus namespace (Standard
-   or Premium) with the data-plane rights the tests need; they create and modify
-   messaging entities, so [Azure Service Bus Data Owner][sb-roles] at namespace
-   scope is expected. Authorize it for this pipeline only and add a branch-control
-   check for master. Set the nonsecret pipeline variable `SERVICE_BUS_NAMESPACE`
-   to the namespace FQDN, for example `your-test-namespace.servicebus.windows.net`.
-   `AzureCLI@2` signs in with isolated CLI configuration, and the tests'
-   `DefaultAzureCredential` uses that session. The pipeline does not deploy
-   namespaces, resource groups or role assignments.
+2. **Integration connection (in place).** The integration stage reuses the
+   existing msazure/One Azure Resource Manager connection `ADO-AVS-OSS-Access`
+   ([workload identity federation][wif] to a user-assigned managed identity; no
+   GitHub federation or stored secret). That identity holds
+   [Azure Service Bus Data Owner][sb-roles] on the disposable Standard namespace
+   `datatype-channels-ci` (resource group `datatype-channels-ci`, Central US) and
+   nothing else beyond its existing subscription Reader role. The namespace has
+   local (SAS) authentication disabled, so its FQDN is set directly in the YAML.
+   The connection is authorized per pipeline; this definition must be on its list.
+   It is shared with other AVS pipelines, so do not add branch-control or
+   exclusive-lock checks to it; the integration stage's master-only condition and
+   `check-trust` gate the login instead. `AzureCLI@2` signs in with isolated CLI
+   configuration, and the tests' `DefaultAzureCredential` uses that session. The
+   pipeline does not deploy namespaces, resource groups or role assignments.
 3. **NuGet connection.** Create the external NuGet
    [service connection][nuget-connection] `DatatypeChannels-ASB-NuGetOrg` to
    `https://api.nuget.org/v3/index.json` with a
@@ -261,9 +263,9 @@ the `NuGet.config` copied into the drop.
    `ob_release_environment: Production` alone does not add a human gate.
    Require independent maintainer approval and disallow self-approval.
 5. **Permissions.** Restrict who can queue and edit the definition. Disable
-   queue-time overrides of `PACKAGE_PATCH_OFFSET` and `SERVICE_BUS_NAMESPACE`.
-   Configure an exclusive lock on the integration connection so runs are
-   serialized: existing tests share fixed queue names.
+   queue-time overrides of `PACKAGE_PATCH_OFFSET`. Existing tests share fixed
+   queue names, so integration runs must not overlap: the master trigger batches
+   CI runs; avoid queuing manual runs while one is in progress.
 6. **GitHub branch protection.** Protect `master` and require at least one
    review. This must be in place before signing release branches.
 

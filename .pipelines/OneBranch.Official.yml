@@ -7,6 +7,7 @@ parameters:
   default: false
 
 trigger:
+  batch: true
   branches:
     include:
     - master
@@ -124,7 +125,7 @@ extends:
         - task: AzureCLI@2
           displayName: Test against the existing Service Bus namespace
           inputs:
-            azureSubscription: DatatypeChannels-ASB-Integration
+            azureSubscription: ADO-AVS-OSS-Access
             scriptType: ps
             scriptLocation: inlineScript
             addSpnToEnvironment: false
@@ -135,7 +136,8 @@ extends:
               exit $LASTEXITCODE
           env:
             ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop
-            SERVICE_BUS_NAMESPACE: $(SERVICE_BUS_NAMESPACE)
+            # Not a secret: the namespace accepts Entra ID only (local/SAS auth is disabled).
+            SERVICE_BUS_NAMESPACE: datatype-channels-ci.servicebus.windows.net
         - task: PublishTestResults@2
           condition: succeededOrFailed()
           inputs:
