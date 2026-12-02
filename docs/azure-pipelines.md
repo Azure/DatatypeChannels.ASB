@@ -1,62 +1,60 @@
 # Azure Pipelines build and release
 
-This migration removes GitHub federation to the Corp tenant and moves CI and
-release to Azure Pipelines. The federated credentials have already been removed.
-**Do not recreate the GitHub federated credentials**,
-restore `AZURE_CREDENTIALS`, or add a client secret as a workaround.
+CI and release run on Azure Pipelines. GitHub federation to the Corp tenant has
+been removed. **Do not recreate the GitHub federated credentials**, restore
+`AZURE_CREDENTIALS`, or add a client secret as a workaround.
 
-This repository supplies YAML and scripts. PR validation is hosted in
-**`avs-oss/Public`**; the official build, signing, integration and release
-pipeline is a **OneBranch** pipeline in **`msazure/One`**. The
-**OSS-FSharp-Consumption** dependency feed lives in `avs-oss/Public`.
-Administrators must complete the setup below before enabling trusted runs.
+This repository supplies YAML and scripts. Administrators own the definitions,
+pools, connections and approvals described below. Those resources are the
+security boundary, because a PR can change any YAML or script in this repository.
 
-## Two definitions, not two release paths
+## Three pipelines
 
-| Definition | Host | YAML path | Governed template | Authorization |
+| Pipeline | Host and definition | YAML | Template | Credentials |
 |---|---|---|---|---|
-| PR validation | `avs-oss/Public`, `DatatypeChannels.ASB-PR` (ID 10) | `/.pipelines/azure-pipelines-pr.yml` (stage in PR-only `/.pipelines/build.yml`) | `v1/1ES.Unofficial.PipelineTemplate.yml@1esPipelines` | Untrusted, isolated pools; no Azure, signing or publishing resources |
-| Official | `msazure/One`, created through Start Right | `/.pipelines/OneBranch.Official.yml` | `v2/OneBranch.Official.CrossPlat.yml@templates` | Protected master, restricted queues and approved resources |
+| PR validation | `avs-oss/Public`, `DatatypeChannels.ASB-PR` (ID 10) | `/.pipelines/azure-pipelines-pr.yml` (stage in `/.pipelines/build.yml`) | `v1/1ES.Unofficial.PipelineTemplate.yml@1esPipelines` | None |
+| Preview | `avs-oss/Public`, `DatatypeChannels.ASB-Preview` (to be created) | `/.pipelines/azure-pipelines-preview.yml` | `v1/1ES.Official.PipelineTemplate.yml@1esPipelines` | `Scripting Metadata` (Service Bus tests, preview feed push) |
+| Official promotion | `msazure/One`, `DatatypeChannels.ASB` (ID 491748) | `/.pipelines/OneBranch.Official.yml` | `v2/OneBranch.Official.CrossPlat.yml@templates` | `ADO-AVS-OSS-Access` (read the preview run), OneBranch signing, `DatatypeChannels-ASB-NuGetOrg` |
 
-The PR entrypoint uses the repository alias `1esPipelines`
+The flow is one way. A master push builds and tests a preview in `avs-oss`. A
+maintainer then promotes one chosen preview run in `msazure`. Promotion signs
+that exact package and, after approval, pushes it to nuget.org.
+
+The 1ES entrypoints use the repository alias `1esPipelines`
 (`1ESPipelineTemplates/1ESPipelineTemplates`, `refs/tags/release`). The official
 entrypoint uses the alias `templates` (`OneBranch.Pipelines/GovernedTemplates`,
-`refs/heads/main`) with `release.category: NonAzure`. The two entrypoints share
-no stage template: `build.yml` is used only by PR validation.
-The PR definition never supplies an artifact to the official one, and there is
-no pipeline-completion release trigger. Do not authorize the PR definition for
-the integration connection, the NuGet connection or any official resource.
+`refs/heads/main`) with `release.category: NonAzure`. The PR definition never
+supplies an artifact to the other pipelines, and there is no pipeline-completion
+trigger. Do not authorize the PR definition for any connection, feed or
+environment.
 
-The earlier official definition in `avs-oss/Public` (ID 11) no longer exists and
-must not be recreated; the earlier 1ES official entrypoint was deleted. An earlier
-disabled PR definition in `msazure/One` (487767) should be deleted at cutover,
-together with its leftover GitHub webhook.
+The earlier `avs-oss/Public` official definition (ID 11) and the earlier
+in-build signing official pipeline no longer exist. Do not recreate them.
 
-## Behavior (after administrator prerequisites)
+## Behavior
 
-| Invocation | Build/package | Service Bus tests | NuGet publication |
-|---|---|---|---|
-| PR targeting master (PR definition) | Yes, unsigned, no credentials | No | Never |
-| Draft PR | Not automatically | No | Never |
-| Master push (official) | Yes, signed | Yes | Never |
-| Tag push | Not triggered | No | Never |
-| Manual master run, default parameters | Yes, signed | Yes | Never |
-| Manual master run, `publishPackage: true` | Yes, signed | Required | Only after release approval |
-| Manual tag or feature-branch run (official) | Stages skipped | No | Never |
-| Manual PR-definition run | Yes, unsigned candidate | No | Never |
+| Invocation | Build/package | Service Bus tests | Signing | Publication |
+|---|---|---|---|---|
+| PR targeting master (PR definition) | Yes, unsigned, no credentials | No | No | Never |
+| Draft PR | Not automatically | No | No | Never |
+| Master push (preview) | Yes, `X.Y.N-preview` | Yes | No | Preview feed, after tests pass |
+| Manual master run (preview) | Same as master push | Yes | No | Preview feed, after tests pass |
+| Tag push or non-master branch (preview) | Stages skipped | No | No | Never |
+| Manual master run (promotion), `publishPackage: false` | No rebuild; repack only | No | Yes | Never; sign and stage only |
+| Manual master run (promotion), `publishPackage: true` | No rebuild; repack only | No | Yes | nuget.org, after approval |
 
-`build.fsx` is the single entrypoint for local and pipeline orchestration.
-It uses the existing FAKE target engine, not a wrapper or a separate dispatcher.
-The two YAML entrypoints remain separate trust boundaries. PR packages are
-**untested, unsigned candidates**, not releasable outputs.
+`build.fsx` is the single entrypoint for local and pipeline orchestration. It
+uses the existing FAKE target engine. The YAML files stay separate trust
+boundaries. PR packages are **untested, unsigned candidates**. Preview packages
+are tested but unsigned. Only promoted packages are signed and releasable.
 
-## PR validation (`avs-oss/Public`)
+## PR validation (`avs-oss/Public`, definition 10)
 
 The single Build job checks out the repository, runs `UseDotNet@2` with
-`useGlobalJson: true`, then `script: dotnet fsi build.fsx -t ci`. There are no
-PowerShell steps, credentials, signing, `NuGetAuthenticate` or Azure login.
-The job declares `templateContext.outputs` with `output: pipelineArtifact`
-(artifact `drop`), so 1ES controls output scanning. Restore is anonymous from
+`useGlobalJson: true`, then `dotnet fsi build.fsx -t ci`. There are no
+credentials, no signing, no `NuGetAuthenticate` and no Azure login. The job
+declares `templateContext.outputs` with `output: pipelineArtifact` (artifact
+`drop`), so 1ES controls output scanning. Restore is anonymous from
 `OSS-FSharp-Consumption`.
 
 Pools are nonsecret definition variables, with queue-time overrides disabled:
@@ -66,139 +64,206 @@ Pools are nonsecret definition variables, with queue-time overrides disabled:
 | Build job | `PR_POOL_NAME`, `PR_POOL_IMAGE` | `avs-management-1es-arm64-pool-westus2`, `avs-management-azure-linux-3-arm64-1es-image-westus2` | `linux` |
 | Source analysis | `PR_SOURCE_ANALYSIS_POOL_NAME`, `PR_SOURCE_ANALYSIS_POOL_IMAGE` | `avs-management-1es-hosted-pool`, `avs-management-windows-2025-1es-image` | `windows` |
 
-The build runs on **Azure Linux 3 ARM64** because the shared Ubuntu build compute
-is being retired and open-source builds must use the Azure Linux pool. Source
-analysis stays on Windows. The definition uses the `Public` GitHub App connection.
-ADO pools are organization-scoped, so these `avs-oss` pools cannot serve a
-definition in `msazure/One`. These pools are shared with other AVS projects and
-rely on 1ES ephemeral agents for isolation; confirm that with the pool owners and
-authorize them for the PR definition only. An image is an identifier available
-**in that pool**, not an arbitrary `vmImage` label.
+The build runs on **Azure Linux 3 ARM64**, because the shared Ubuntu build
+compute is being retired and open-source builds must use the Azure Linux pool.
+Source analysis stays on Windows. The definition uses the `Public` GitHub App
+connection. These pools are shared with other AVS projects and rely on 1ES
+ephemeral agents for isolation. An image is an identifier available **in that
+pool**, not an arbitrary `vmImage` label. ADO pools are organization-scoped, so
+`avs-oss` pools cannot serve a definition in `msazure/One`.
 
-PR run 1422 passed on the earlier Windows build image. **The Linux ARM64
-configuration has not run yet.**
+**Known issue:** GitHub PR events do not reach `avs-oss` automatically yet. The
+Azure Pipelines GitHub App is not mapped to `avs-oss` for this repository, and
+fixing that needs an owner of the Azure GitHub organization. Until then,
+maintainers queue definition 10 manually on the PR branch.
 
-## Official pipeline (`msazure/One`, OneBranch)
+## Preview (`avs-oss/Public`, `DatatypeChannels.ASB-Preview`)
 
-The official YAML triggers on master pushes and has `pr: none`. Every custom
-stage also requires repository `Azure/DatatypeChannels.ASB` and
-`refs/heads/master`. All jobs use OneBranch Windows containers.
+The preview YAML triggers on master pushes (batched) and has `pr: none`. Both
+stages also require repository `Azure/DatatypeChannels.ASB`, branch
+`refs/heads/master` and reason `IndividualCI`, `BatchedCI` or `Manual`. The
+build job uses the same ARM64 pool and Windows source analysis pool as PR
+validation, set directly in the YAML.
 
-1. **build** (job `build`): `UseDotNet@2` → `build.fsx -t official-compile` →
-   `onebranch.pipeline.signing@1` with `signing_profile: external_distribution`
-   on `out\drop.signing\*.dll` → `build.fsx -t official-pack` →
-   `onebranch.pipeline.signing@1` with `cp_code: CP-401405` on
-   `out\drop\nuget\*.nupkg` → `build.fsx -t official-stage`.
-   `ob_outputDirectory` is `out\drop`, published by OneBranch as artifact
-   `drop_build_build`. Signing inputs stay in the sibling `out\drop.signing`,
-   outside the uploaded artifact.
-2. **integration** (job `integration`, `lockBehavior: sequential`): checkout with
-   `fetchDepth: 0` → `UseDotNet@2` → `build.fsx -t check-trust` (master ancestry,
-   before Azure login) → download `drop_build_build` from the current run to
-   `$(Pipeline.Workspace)\drop` → `AzureCLI@2` with the shared connection
-   `ADO-AVS-OSS-Access` running `build.fsx -t integration` against
-   `datatype-channels-ci.servicebus.windows.net` → `PublishTestResults@2`.
-   Missing results, zero tests, failed tests or skipped tests fail integration.
-3. **release** (only when the queue-time parameter `publishPackage` is `true`):
-   requires a manual run of `refs/heads/master` and
-   `dependencies.integration.result == 'Succeeded'`. It sets
-   `ob_release_environment: Production` and runs as a deployment job
-   (`ob_release_usedeploymentjob: true`) against the ADO environment
-   `DatatypeChannels-ASB-Release`, whose approvals gate the push. It uses a
-   `type: release`, `os: windows`
-   pool and receives the drop through a governed `templateContext.inputs`
-   `pipelineArtifact`. It runs `UseDotNet@2` from the drop's `global.json`,
-   then `build.fsx -t publish`, then `DotNetCoreCLI@2` `push` with
-   `nuGetFeedType: external` and `publishFeedCredentials:
-   DatatypeChannels-ASB-NuGetOrg`.
+1. **build**: checkout, `UseDotNet@2`, then `build.fsx -t preview`. This runs the
+   offline checks and the CI build, compiles assemblies as `X.Y.N`, and packs
+   package version `X.Y.N-preview` without rebuilding. The drop is published as
+   pipeline artifact `drop`.
+2. **integration** (`lockBehavior: sequential`):
+   - Checkout with `fetchDepth: 0`, then `UseDotNet@2`.
+   - `sudo dnf install -y azure-cli`. This is an owner-approved runtime install
+     from the Azure Linux repository, the same as AVS.Management. The ARM64 image
+     has no Azure CLI.
+   - `build.fsx -t check-trust` (master ancestry, before any Azure login).
+   - `AzureCLI@2` with the connection `Scripting Metadata` runs
+     `build.fsx -t preview-integration`. It verifies the unsigned preview drop,
+     then tests it against `datatype-channels-ci.servicebus.windows.net`. The
+     namespace FQDN is set in the step environment in the YAML, not as a pipeline
+     variable. It is not a secret, because the namespace accepts Entra ID only.
+   - `PublishTestResults@2`. Missing results, zero tests, failed tests or skipped
+     tests fail the stage.
+   - `AzureCLI@2` with `Scripting Metadata` runs `build.fsx -t preview-publish`.
+     It pushes the tested preview to the feed in the YAML variable
+     `PREVIEW_FEED`.
 
-Signature checks are real, not markers. `official-pack`, `official-stage`,
-`integration` and `publish` verify the first-party DLLs with Windows PowerShell's
-`Get-AuthenticodeSignature`: the signature must be valid, embedded, timestamped
+`PREVIEW_FEED` is currently
+`https://pkgs.dev.azure.com/avs-oss/Public/_packaging/Unofficial-AVS-Automation-AdminTools/nuget/v3/index.json`.
+The feed choice is pending maintainer confirmation. Changing it means changing
+only this one variable. `preview-publish` accepts only an `avs-oss` Azure
+Artifacts NuGet v3 URL.
+
+The push uses a short-lived Entra token for the `Scripting Metadata` identity.
+The token goes into a temporary `NuGet.config` that is deleted after the push.
+It is never written to the repository or passed on the command line, and the
+pipeline does not use the shared project build identity to push.
+
+`Scripting Metadata` uses [workload identity federation][wif] to the same
+user-assigned managed identity as the `msazure` connection `ADO-AVS-OSS-Access`.
+That identity holds [Azure Service Bus Data Owner][sb-roles] on the
+`datatype-channels-ci` namespace only. The namespace has local (SAS)
+authentication disabled. `AzureCLI@2` signs in with isolated CLI configuration,
+and the tests' `DefaultAzureCredential` uses that session. The pipeline does not
+deploy namespaces, resource groups or role assignments.
+
+## Official promotion (`msazure/One`, definition 491748)
+
+The definition `DatatypeChannels.ASB` lives in `\Custom\Azure-Dedicated`. It was
+created through Start Right as a OneBranch pipeline with a GitHub OAuth webhook.
+The YAML has `trigger: none` and `pr: none`. Run it manually on master with two
+parameters:
+
+- `previewRunId`: the `avs-oss` preview run ID to promote.
+- `publishPackage`: default `false`, which signs and stages only.
+
+Every stage also requires repository `Azure/DatatypeChannels.ASB`, reason
+`Manual` and `refs/heads/master`.
+
+### Build job (Windows OneBranch container)
+
+1. `UseDotNet@2`.
+2. `AzureCLI@2` with `ADO-AVS-OSS-Access` gets an Azure DevOps token, then runs
+   `build.fsx -t promote-fetch`. It checks that the `avs-oss` run is from
+   definition `DatatypeChannels.ASB-Preview`, repository
+   `Azure/DatatypeChannels.ASB`, branch master, is completed and succeeded, and
+   has reason CI or manual. It then downloads that run's `drop` artifact. It
+   does not read the feed. It checks the package hash, identity and version and
+   that the package is unsigned, writes `promotion.json`, and stages the
+   first-party DLL in `out\drop.signing` for signing.
+3. `onebranch.pipeline.signing@1` with `signing_profile: external_distribution`
+   signs the DLL.
+4. `build.fsx -t promote-pack` verifies the DLL's Authenticode signer is
+   `CN=Microsoft Corporation` and repacks the preview package. Only the version
+   (in the nuspec and the `.psmdcp` core properties) and the DLL change.
+5. `onebranch.pipeline.signing@1` with `cp_code: CP-401405` signs the nupkg.
+6. `build.fsx -t promote-stage` verifies both signatures, asserts that nothing
+   else changed from the preview, and writes `package.sha256`.
+
+`ob_outputDirectory` is `out\drop`, published by OneBranch as artifact
+`drop_build_build`. Signing inputs stay in the sibling `out\drop.signing`,
+outside the uploaded artifact. The drop carries `build.fsx`, `global.json`,
+`NuGet.config`, `RELEASE_NOTES.md`, `promotion.json` and `package.sha256`
+alongside `nuget/`.
+
+There is no rebuild and no second integration run. Integration already gated the
+preview. Promotion changes only signatures and the version, and every other byte
+is asserted identical to the tested preview.
+
+### Release stage (only when `publishPackage: true`)
+
+The stage is a OneBranch deployment job on the ADO environment
+`DatatypeChannels-ASB-Release`. It sets `ob_release_environment: Production`,
+`ob_release_usedeploymentjob: true` and `ob_deploymentjob_environment`. It uses a
+`type: release`, `os: windows` pool and receives `drop_build_build` through a
+governed `templateContext.inputs` `pipelineArtifact`. It runs `UseDotNet@2` from
+the drop's `global.json`, then `build.fsx -t publish`, then `DotNetCoreCLI@2`
+`push` with `nuGetFeedType: external` and `publishFeedCredentials:
+DatatypeChannels-ASB-NuGetOrg`.
+
+`build.fsx -t publish` reads the version from `promotion.json`, checks the
+package against `package.sha256`, and verifies both signatures. It does not push:
+the native `DotNetCoreCLI@2` task owns the NuGet credential. `publish-check`
+requires a manual master run and `RELEASE_REQUESTED=true`, which only the gated
+release job maps. That is a consistency check, not an approval mechanism. No
+duplicate-skip option hides publication errors. Repeating a successful publish
+fails on nuget.org, so inspect the existing package before retrying.
+
+### Signature checks
+
+Signature checks are real, not markers. `promote-pack`, `promote-stage` and
+`publish` verify the first-party DLL with Windows PowerShell's
+`Get-AuthenticodeSignature`. The signature must be valid, embedded, timestamped
 and issued to a subject starting with `CN=Microsoft Corporation,`. This catches a
-mistyped OneBranch profile, which would otherwise silently fall back to a
-different signer. Packages are checked with `dotnet nuget verify --all`.
-Only the two first-party DLLs are signed; third-party dependencies are never
-re-signed. Packing uses the signed bytes with `--no-build --no-restore`.
-
-`build.fsx -t publish` validates the package filename and nuspec ID/version, the
-SHA256 recorded at build time, equality of the packaged and tested library, and
-both signatures. It does not push: the native `DotNetCoreCLI@2` task owns the
-NuGet credential. No duplicate-skip option hides publication errors; repeating a
-successful publish fails on nuget.org, so inspect the existing package before
-retrying. OneBranch release jobs have no checkout, so the drop carries
-`build.fsx`, `global.json`, `NuGet.config`, `RELEASE_NOTES.md` and
-`package.sha256` alongside `nuget/` and `tests/`. The hash file is a consistency
-check, not a signature or a substitute for governed provenance.
-`publish-check` also requires `INTEGRATION_SUCCEEDED=true`, mapped only by the
-gated release job; it is not an approval mechanism.
+mistyped OneBranch profile, which would otherwise fall back to a different
+signer. Packages are checked with `dotnet nuget verify --all`. Only the
+first-party DLL is signed. Third-party dependencies are never re-signed.
 
 There is no ESRP registration, ESRP connection or ESRP variable, no
 `NuGetAuthenticate`, no restore service connection and no release variable group.
-OneBranch signing and the external NuGet connection replace them.
 
-The YAML includes owner-approved runtime SDK downloads: `UseDotNet@2` fetches the
-`global.json`-pinned SDK (**10.0.403/latestPatch**) from
-`builds.dotnet.microsoft.com` because the images have no .NET.
+All three pipelines include owner-approved runtime SDK downloads: `UseDotNet@2`
+fetches the `global.json`-pinned SDK (**10.0.403/latestPatch**) from
+`builds.dotnet.microsoft.com`, because the images have no .NET.
 
-### One target surface, separate dependency graphs
+## Targets
 
-All targets have descriptions in FAKE's listing. Introspection target bodies do
-not load release notes or settings, look up secrets, authenticate, provision,
-publish, or execute any inspected target bodies.
+All targets have descriptions in FAKE's listing. Introspection does not load
+release notes or settings, look up secrets, authenticate, provision, publish, or
+run any inspected target bodies.
 
 ```powershell
 dotnet fsi build.fsx -- --help
 dotnet fsi build.fsx --list
-dotnet fsi build.fsx -t graph ci official-compile official-pack official-stage integration publish test
+dotnet fsi build.fsx -t graph ci preview preview-integration preview-publish promote-fetch promote-pack promote-stage publish test
 dotnet fsi build.fsx --write-info "$env:TEMP/asb-targets.json"
 ```
 
-| Target | Hard dependency graph / behavior |
+| Target | Dependency graph and behavior |
 |---|---|
 | `check` | Offline contract checks only; requires external scratch `CHECK_DIRECTORY` |
-| `ci` | `ci-preflight` and `check` → `ci-meta` → `ci-restore` → `ci-build` → `ci-package` → `ci-stage` → `ci` |
-| `signing-preflight` | Trusted repository/master/reason on Windows; no signing configuration or resource lookup |
-| `official-compile` | `signing-preflight`, then the `ci-build` closure (including checks); isolate only the two first-party DLLs in `drop.signing/`; **no pack/stage** |
-| `official-pack` | Standalone resume after DLL signing: verify signatures/run versions, copy exact bytes into build/test outputs, pack with `--no-build --no-restore` |
-| `official-stage` | Standalone resume after NuGet signing: verify actual signatures and byte equality, stage the test runtime closure and write the final hash |
-| `check-trust` | Trusted repository/master/reason and Git ancestry; executed before Azure login |
-| `integration` | `check-trust` → `integration-artifact` → `integration`; no build/pack |
-| `publish` | `publish-check` → `publish-artifact` → `publish`; **no checkout, Git, clean, restore, build, pack, live tests or push** |
+| `ci` | `ci-preflight` and `check` → `ci-meta` → `ci-restore` → `ci-build` → `ci-package` → `ci-stage` → `ci`; unsigned `X.Y.N`, no credentials |
+| `preview` | `preview-preflight`, then the `ci-build` closure (including checks) → `preview-package` → `preview-stage` → `preview`; no credentials |
+| `check-trust` | Trusted repository, master, reason and Git ancestry; run before Azure login |
+| `preview-integration` | `check-trust` → `preview-integration`; verifies the drop, then runs the Service Bus tests; no build or pack |
+| `preview-publish` | `check-trust` → `preview-publish`; needs `PREVIEW_FEED` and `PREVIEW_FEED_TOKEN` |
+| `promote-fetch` | Standalone; Windows, manual master run; needs `PREVIEW_RUN_ID` and `AVS_OSS_TOKEN` |
+| `promote-pack` | Standalone resume after DLL signing; never builds |
+| `promote-stage` | Standalone resume after NuGet signing; seals the artifact |
+| `publish` | `publish-check` → `publish`; **no checkout, Git, clean, restore, build, pack, live tests or push** |
 | `release` | Alias depending only on `publish` |
-| Local `test` (default) | Existing `clean` → `restore` → `meta` → `build` → `test`; **contacts Azure** |
-| Local `package` | Existing local build graph → `package`; development output, not release input |
+| Local `test` (default) | `clean` → `restore` → `meta` → `build` → `test`; **contacts Azure** |
+| Local `package` | Local build graph → `package`; development output, not release input |
 | Local `init` | Explicit developer provisioning only; never a dependency of CI or introspection |
 
-For `ci`, set `ARTIFACT_DIRECTORY`, `CHECK_DIRECTORY`, `BUILD_BUILDID` and
-`PACKAGE_PATCH_OFFSET`; YAML provides these through variables and step
-environment mappings. Privileged target bodies repeat their authorization guards
-because FAKE permits `--single-target`. Resume targets do not rebuild: packing
-refuses an existing NuGet output directory and staging refuses an already sealed
-artifact. Use a fresh build after a failed or partial signing attempt.
+Privileged target bodies repeat their authorization guards, because FAKE permits
+`--single-target`. Resume targets do not rebuild: `promote-pack` refuses an
+existing NuGet output directory and `promote-stage` refuses an already sealed
+artifact. After a failed or partial signing attempt, start a fresh promotion run.
 
-### Versions and metadata
+### Versions
 
-The release-note major/minor and any prerelease suffix are preserved; the patch
-is `Build.BuildId + PACKAGE_PATCH_OFFSET`. Git tags are not consulted. A manually
-opted-in master run creates a version once during Build; Integration and Release
-use that exact version and artifact. CI compilation passes the version to both
-first-party DLLs, so signing inputs and artifacts are checked against it.
+The `RELEASE_NOTES.md` heading supplies major and minor, and must be numeric
+(`X.Y.Z`, no prerelease suffix) for preview and promotion. The patch `N` is the
+preview run's `Build.BuildId + PACKAGE_PATCH_OFFSET` and must be at most 65534,
+the assembly version limit. Git tags are not consulted.
 
-`msazure` build IDs are large (hundreds of millions) but still fit an unsigned
-32-bit integer with the offset. Versions must stay above every version already
-published for that major/minor; check nuget.org before the first release and set
-a nonnegative `PACKAGE_PATCH_OFFSET` in `.pipelines/OneBranch.Official.yml` if
-needed. Do not allow queue-time overrides of version or security variables.
+The preview compiles assemblies as `X.Y.N` and packs `X.Y.N-preview`. Promotion
+strips `-preview`, so the released package is `X.Y.N` with the same assembly
+version. The promotion run's own build ID is never used.
+
+Versions must stay above every version already published for that major and
+minor. Check nuget.org before the first release and, if needed, set a
+nonnegative `PACKAGE_PATCH_OFFSET` in `.pipelines/azure-pipelines-preview.yml`.
+Do not allow queue-time overrides of version or security variables.
 
 ## Dependency feed
 
 `NuGet.config` clears inherited sources and selects only
 `https://pkgs.dev.azure.com/avs-oss/Public/_packaging/OSS-FSharp-Consumption/nuget/v3/index.json`.
-The feed's **sole upstream is public NuGet.org**; there is no client-side
+The feed's **sole upstream is public NuGet.org**. There is no client-side
 NuGet.org fallback, credential material or `defaultPushSource`. Solution restore,
 local tool restore and FSI `#r "nuget: ..."` resolution all use it. Do not add
-`--source`, `--add-source` or FSI source overrides to bypass it.
+`--source`, `--add-source` or FSI source overrides to bypass it. The preview
+push uses its own temporary config and does not change this file.
 
 Saved packages restore **anonymously**. Empty-cache solution restore, isolated
 FSI resolution and tool-manifest restore all passed with authentication plugins
@@ -208,7 +273,7 @@ When a dependency update adds a version not yet in the feed, a maintainer with
 [Feed and Upstream Reader (Collaborator)][feed-permissions] on
 `OSS-FSharp-Consumption` must restore it once to save it from the upstream before
 CI can restore it. **CI identities get no Collaborator role**, and no pipeline
-authenticates to the feed. Never run unreviewed PR code with credentials to
+authenticates to this feed. Never run unreviewed PR code with credentials to
 populate the feed.
 
 Microsoft's [public-feed lifecycle guidance][public-feeds] says existing public
@@ -220,112 +285,142 @@ forks or falling back to NuGet.org.
 This feed does not advertise a `VulnerabilityInfo` resource, so the absence of
 advisory warnings is not evidence of a clean audit. Earlier builds reported
 NU1902 (OpenTelemetry.Api) and NU1901 (transitive NuGet.Packaging/NuGet.Protocol)
-advisories; they remain unresolved and need normal dependency review.
+advisories. They remain unresolved and need normal dependency review.
 
 `build.fsx` pins its own references: FAKE **6.2.0**, Farmer **1.9.36**,
 configuration JSON/binder **10.0.14**, StructuredLogger **2.2.291**. FSI resolves
 them before any target runs, including in the checkout-free release job, using
 the `NuGet.config` copied into the drop.
 
-## Required administrator configuration (`msazure/One` official)
+## Administrator setup
 
-1. **Create the definition through Start Right.** In `msazure/One`, open Start
-   Right and choose a governed pipeline for GitHub `Azure/DatatypeChannels.ASB`
-   with classification **Production**. Check **"I'm creating a OneBranch
-   pipeline"**, use folder `\Custom\Azure-Dedicated` and YAML
-   `/.pipelines/OneBranch.Official.yml`, and save without running. Creating the
-   GitHub webhook needs repository **Admin** (Maintain is not enough) or an
-   approved admin-authorized GitHub connection.
-2. **Integration connection (in place).** The integration stage reuses the
-   existing msazure/One Azure Resource Manager connection `ADO-AVS-OSS-Access`
-   ([workload identity federation][wif] to a user-assigned managed identity; no
-   GitHub federation or stored secret). That identity holds
-   [Azure Service Bus Data Owner][sb-roles] on the disposable Standard namespace
-   `datatype-channels-ci` (resource group `datatype-channels-ci`, Central US) and
-   nothing else beyond its existing subscription Reader role. The namespace has
-   local (SAS) authentication disabled, so its FQDN is set directly in the YAML.
-   The connection is authorized per pipeline; this definition must be on its list.
-   It is shared with other AVS pipelines, so do not add branch-control or
-   exclusive-lock checks to it; the integration stage's master-only condition and
-   `check-trust` gate the login instead. `AzureCLI@2` signs in with isolated CLI
-   configuration, and the tests' `DefaultAzureCredential` uses that session. The
-   pipeline does not deploy namespaces, resource groups or role assignments.
-3. **NuGet connection.** Create the external NuGet
-   [service connection][nuget-connection] `DatatypeChannels-ASB-NuGetOrg` to
-   `https://api.nuget.org/v3/index.json` with a
-   [scoped API key][nuget-scoped-keys] owned by the `azure-fsharp-libs`
-   organization, limited to this package and push of new versions only.
-   nuget.org caps new keys at 30 days and its Trusted Publishing does not
-   support Azure Pipelines, so create the key just before each release and
-   update the connection with it. Normal master builds do not need the
-   connection; only `publishPackage: true` runs reference it. Authorize it for
-   this pipeline only.
-4. **Production release approval.** Create the ADO environment
-   `DatatypeChannels-ASB-Release` in msazure/One with an approval check. OneBranch
-   applies environment approvals only because the release stage sets
-   `ob_release_usedeploymentjob: true` and `ob_deploymentjob_environment`;
-   `ob_release_environment: Production` alone does not add a human gate.
-   Require independent maintainer approval and disallow self-approval.
-5. **Permissions.** Restrict who can queue and edit the definition. Disable
-   queue-time overrides of `PACKAGE_PATCH_OFFSET`. Existing tests share fixed
-   queue names, so integration runs must not overlap: the master trigger batches
-   CI runs; avoid queuing manual runs while one is in progress.
-6. **GitHub branch protection.** Protect `master` and require at least one
-   review. This must be in place before signing release branches.
+### Preview definition (`avs-oss/Public`)
 
-Resources and branch policies are the security boundary, since PRs can modify
-scripts and YAML. Do not enable a connection until its checks are in place, and
-never treat a condition in contributor-editable YAML as an authorization boundary.
+1. Create a definition named exactly `DatatypeChannels.ASB-Preview` for GitHub
+   `Azure/DatatypeChannels.ASB` with YAML `/.pipelines/azure-pipelines-preview.yml`,
+   using the GitHub App connection `Public`. The name matters: `promote-fetch`
+   rejects runs from any other definition.
+2. Authorize the ARM64 pool, the Windows source analysis pool and the
+   `Scripting Metadata` connection for **this definition only**. Never authorize
+   them for the PR definition.
+3. Make sure the `Scripting Metadata` identity can push to the chosen preview
+   feed.
+4. Do **not** grant the project build service write access to the feed. PR jobs
+   share that identity.
+5. Restrict who can queue and edit the definition. Do not make
+   `PACKAGE_PATCH_OFFSET` or `PREVIEW_FEED` settable at queue time. Existing tests share fixed queue
+   names, so integration runs must not overlap. The master trigger batches runs
+   and the integration stage locks sequentially; avoid queuing manual runs while
+   one is in progress.
 
-### PR/fork policy (`avs-oss/Public`)
+### Official definition (`msazure/One`, 491748)
+
+1. **Definition (done).** Created through Start Right in `\Custom\Azure-Dedicated`
+   as a OneBranch pipeline, YAML `/.pipelines/OneBranch.Official.yml`, with a
+   GitHub OAuth webhook.
+2. **Preview access.** The definition uses the shared Azure Resource Manager
+   connection `ADO-AVS-OSS-Access` ([workload identity federation][wif], no
+   stored secret) only to get a token that reads the preview run and its `drop`
+   artifact in `avs-oss/Public`. The connection is authorized per pipeline, so
+   this definition must be on its list. It is shared with other AVS pipelines,
+   so do not add branch-control or exclusive-lock checks to it. The stage
+   conditions and `promote-fetch` checks gate its use.
+3. **NuGet connection.** The external NuGet [service connection][nuget-connection]
+   `DatatypeChannels-ASB-NuGetOrg` points to `https://api.nuget.org/v3/index.json`.
+   It is authorized for definition 491748 only. Only `publishPackage: true` runs
+   reference it.
+4. **Release approval.** The ADO environment `DatatypeChannels-ASB-Release` has an
+   approval check: approvers Eugene Tolmachev and Lara Bailen Boluda, one approval
+   required, the requester cannot approve, 3-day timeout. OneBranch applies
+   environment approvals only because the release stage is a deployment job;
+   `ob_release_environment: Production` alone adds no human gate.
+5. **Permissions.** Restrict who can queue and edit the definition. Do not allow
+   queue-time overrides of variables.
+6. **GitHub branch protection.** Protect `master` and require at least one review.
+
+### nuget.org
+
+The package is owned by the nuget.org organization `azure-fsharp-libs`.
+
+- nuget.org caps API keys at 30 days, and its Trusted Publishing does not
+  support Azure Pipelines. Just before a release, create a
+  [scoped API key][nuget-scoped-keys] limited to push new versions of
+  `DatatypeChannels.ASB`, and update `DatatypeChannels-ASB-NuGetOrg` with it.
+- Before the first signed push, [register the Microsoft signing
+  certificate][nuget-register-cert] on `azure-fsharp-libs`. Take it from the
+  first promoted package. Once a certificate is registered, nuget.org rejects
+  packages that are not signed with a registered certificate.
+
+### PR and fork policy (`avs-oss/Public`)
 
 Keep "Make secrets available to builds of forks" and "Make fork builds have the
 same permissions as regular builds" disabled. Require a maintainer comment before
 validating fork contributions. All PRs, including same-repository PRs, use only
-the PR definition and its pools; trusted tests run only on master. Limit job
-token scope and repository access: "credential-free" means no application,
-Azure, signing or publishing secrets, not that ADO builds without its own
-restricted job token. Do not switch to `pull_request_target`.
+the PR definition and its pools. Trusted tests run only in the preview pipeline
+on master. Limit job token scope and repository access. "Credential-free" means
+no application, Azure, signing or publishing secrets, not that ADO builds
+without its own restricted job token. Do not switch to `pull_request_target`.
 
-## Validation still needed
+Never treat a condition in contributor-editable YAML as an authorization
+boundary. Do not enable a connection until its checks are in place.
 
-None of the following has been proven yet:
+## Release procedure
 
-- **First official run, without publishing:**
-  - OneBranch accepts a GitHub self repository for this pipeline.
-  - Network isolation on the Windows OneBranch containers allows the `avs-oss`
-    feed and `builds.dotnet.microsoft.com`.
-  - Azure CLI is available in the Windows container.
-  - DLL signing with `external_distribution` yields a `CN=Microsoft Corporation`
-    signer and leaves the strong name unchanged.
-  - The `CP-401405` NuGet signature passes `dotnet nuget verify`.
-  - Release-job FSI dependency restore works with a cold cache.
-  - nuget.org may require [registering the signing certificate][nuget-register-cert]
-    before it accepts the signed package.
-- **First Linux ARM64 PR run:** FSI and FAKE on arm64, and the contract check
-  that expects `dotnet nuget verify` to reject an unsigned fixture with NU3004
-  on Linux.
+1. Merge the change to master.
+2. The preview pipeline runs, tests and publishes `3.1.N-preview` to the preview
+   feed.
+3. If you want, try the preview from the preview feed.
+4. Queue definition 491748 on master with `previewRunId` set to the `avs-oss`
+   preview run ID and `publishPackage: false`. Check the signer subjects, the
+   computed version and the package hash.
+5. If the nuget.org key has expired, create a new scoped key and update
+   `DatatypeChannels-ASB-NuGetOrg`.
+6. Queue 491748 again with the same `previewRunId` and `publishPackage: true`.
+7. Approve the release stage.
 
-## Cutover and release procedure
+Automatic pushes, tag runs, default promotion runs, PRs and failed tests never
+publish to nuget.org.
 
-1. Review the PR and the administrator setup independently. Keep the removed
-   GitHub federation removed. `initCI` remains retired and fails closed; local
-   `init` is developer provisioning, not a CI step.
-2. Create and configure the official definition as above. Delete the disabled
-   `msazure/One` PR definition (487767) and its leftover GitHub webhook.
-3. Run the PR definition on the Linux ARM64 pool. Then run the official pipeline
-   on master with `publishPackage: false`. Confirm signer subjects, NuGet
-   verification, a nonempty passing TRX, package metadata and version. Test
-   approval rejection or cancellation without publishing.
-4. Replace the old GitHub required status check with the real Azure Pipelines
-   check only after it has appeared successfully. Remove obsolete GitHub
-   environment secrets. Add an ADO badge only after the pipeline identity is known.
-   `.github/dependabot.yml` is unchanged.
-5. For a separately authorized release, queue **only the official definition**
-   on `refs/heads/master` with `publishPackage: true`. Inspect the computed
-   version, package hash, integration results and signatures before approving.
-   Automatic pushes, tag runs, default manual runs, PRs and failed tests never
-   publish. No release is requested or executed by this migration.
+## Cutover and cleanup
+
+- Map the Azure Pipelines GitHub App to `avs-oss/Public` for this repository.
+- Set the default branch of definition 10 to `master`.
+- Remove GitHub Actions from the CodeQL default setup (needs repository admin).
+- Delete the old GitHub secrets `CLIENT_ID`, `TENANT_ID`, `SUBSCRIPTION_ID` and
+  `NUGET_REPO_KEY`, and the GitHub environments `build` and `release`.
+- Delete the disabled `msazure/One` definition 487767 and its leftover GitHub
+  webhook.
+- Link definition 491748 to the AVS Service Tree service (Production).
+- Replace the old GitHub required status check with the Azure Pipelines check
+  only after it has appeared successfully. Add an ADO badge only after the
+  pipeline identity is known. `.github/dependabot.yml` is unchanged.
+
+`initCI` remains retired and fails closed. Local `init` is developer
+provisioning, not a CI step.
+
+## Validation status
+
+Verified:
+
+- PR runs 1442 and 1443 passed on the Azure Linux 3 ARM64 pool.
+- `dotnet fsi build.fsx -t check` passed **493 checks** locally.
+- An offline preview to promotion repack round trip passed.
+
+Not yet verified:
+
+- Any run of the preview pipeline.
+- Azure CLI install and `AzureCLI@2` on the ARM64 pool for this repository.
+- The token push to the preview feed.
+- Promotion against a real preview run.
+- OneBranch signing: `external_distribution` giving a `CN=Microsoft Corporation`
+  signer with the strong name unchanged, and `CP-401405` passing
+  `dotnet nuget verify`.
+- The nuget.org push.
+
+Known warnings:
+
+- The 1ES secret scanning tool is x64 only and does not run on the ARM64 pool.
+- The CodeQL "actions" check fails because the GitHub workflows were removed.
 
 ## Local checks and limits
 
@@ -335,36 +430,25 @@ With the required SDK preinstalled:
 $env:CHECK_DIRECTORY = "$env:TEMP/asb-contracts"
 dotnet fsi build.fsx -t check
 dotnet fsi build.fsx --list
-dotnet fsi build.fsx -t graph ci integration publish
+dotnet fsi build.fsx -t graph ci preview preview-integration promote-fetch publish
 git diff --check
 ```
 
-The contract checks load the **actual** build script and execute the exact
+The contract checks load the **actual** build script and run the exact
 artifact-hosted entrypoint for help, listing, graph export and denial paths. They
-cover authorization predicates, versioning, package identity, result gates, the
-template selection of both entrypoints, credential scope, exact FAKE dependency
-closures and `--single-target` guard regressions. Unsigned and forged packages
-are rejected by the real `dotnet nuget verify --all` (NU3004) and, on Windows,
-by the real Authenticode check. They do not execute Azure YAML or validate
-configured permissions. `dotnet test` is **not** an offline check: the test
-assembly contacts Azure during discovery.
-
-Current evidence (Windows):
-
-- `dotnet fsi build.fsx -t check` passed **279 checks** with status Ok.
-- The previous contract suite failed against the new YAML with
-  `FAIL: official build has native DLL and NuGet signing boundaries`, before the
-  checks were updated for OneBranch.
-- A signer probe accepted a Microsoft Corporation-signed DLL and rejected both a
-  `CN=.NET`-signed DLL and an unsigned DLL.
-
-No pipeline was queued, no Azure tests ran, nothing was signed and no package
-was published as part of this change.
+cover authorization predicates, versioning, package identity, preview run
+validation, promotion repacking, result gates, the template selection of the
+entrypoints, credential scope, exact FAKE dependency closures and
+`--single-target` guard regressions. Unsigned and forged packages are rejected by
+the real `dotnet nuget verify --all` (NU3004) and, on Windows, by the real
+Authenticode check. The checks do not execute Azure YAML or validate configured
+permissions. `dotnet test` is **not** an offline check: the test assembly
+contacts Azure during discovery.
 
 ## Authoritative references
 
 - [1ES template repository](https://dev.azure.com/msazure/1ESPipelineTemplates/_git/1ESPipelineTemplates)
-  (PR validation only; the YAML tracks the `release` tag)
+  (PR and preview; the YAML tracks the `release` tag)
 - [GitHub triggers and fork security](https://learn.microsoft.com/en-us/azure/devops/pipelines/repos/github)
 - [UseDotNet@2](https://learn.microsoft.com/en-us/azure/devops/pipelines/tasks/reference/use-dotnet-v2)
 - [AzureCLI@2 inputs](https://learn.microsoft.com/en-us/azure/devops/pipelines/tasks/reference/azure-cli-v2)

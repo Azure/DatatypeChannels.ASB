@@ -37,7 +37,7 @@ cache/feed prerequisite still applies):
 ```
 dotnet fsi build.fsx -- --help
 dotnet fsi build.fsx --list
-dotnet fsi build.fsx -t graph ci official-compile official-pack official-stage integration publish test
+dotnet fsi build.fsx -t graph ci preview preview-integration preview-publish promote-fetch promote-pack promote-stage publish test
 ```
 
 The test suite is an integration suite. It creates Service Bus messaging entities
@@ -58,24 +58,31 @@ Where
 dotnet fsi build.fsx
 ```
 
-CI uses two Azure Pipelines definitions. Credential-free PR validation
-(`.pipelines/azure-pipelines-pr.yml`, 1ES Unofficial template in `avs-oss/Public`)
-builds on the Azure Linux 3 ARM64 pool and runs unsigned `build.fsx -t ci`. The
-official OneBranch pipeline (`.pipelines/OneBranch.Official.yml` in `msazure/One`)
-runs `official-compile` → OneBranch DLL signing (`external_distribution`) →
-`official-pack` (no rebuild) → OneBranch NuGet signing → `official-stage`, then
-tests that signed artifact against an existing Service Bus namespace with
-`check-trust` and `integration`. Only the two first-party DLLs are signed;
-third-party dependencies are not re-signed. Both install the `global.json`-pinned
-SDK with `UseDotNet@2` (an approved runtime download). Neither pipeline
-authenticates to the dependency feed.
-Release is an explicitly opted-in manual master run, not a Git tag trigger.
-The `publish` target validates signatures and the tested artifact without building
-or packing; `DotNetCoreCLI@2` then pushes it to nuget.org through an external
-NuGet service connection after release approval. The official pipeline has not
-run yet, and administrator setup is still required; this is not evidence of
-production readiness.
-Neither definition runs local `init`; `initCI` remains retired and fails closed.
+CI and release use three Azure Pipelines:
+
+- **PR validation** (`.pipelines/azure-pipelines-pr.yml`, 1ES Unofficial, `avs-oss/Public`)
+  builds on the Azure Linux 3 ARM64 pool and runs unsigned `build.fsx -t ci`
+  with no credentials.
+- **Preview** (`.pipelines/azure-pipelines-preview.yml`, 1ES Official, `avs-oss/Public`)
+  runs on master pushes. It builds `X.Y.N-preview` with `build.fsx -t preview`,
+  tests it against an existing Service Bus namespace with `preview-integration`,
+  then pushes the tested preview to the preview feed with `preview-publish`.
+- **Official promotion** (`.pipelines/OneBranch.Official.yml`, OneBranch, `msazure/One`)
+  runs manually for one chosen preview run. It fetches that run's drop
+  (`promote-fetch`), signs the first-party DLL, repacks it as `X.Y.N` without
+  rebuilding (`promote-pack`), signs the package and seals the artifact
+  (`promote-stage`). It does not rebuild or retest: only signatures and the
+  version change. Third-party dependencies are not re-signed.
+
+All three install the `global.json`-pinned SDK with `UseDotNet@2` (an approved
+runtime download). None of them authenticates to the dependency feed.
+Release is an explicitly opted-in manual promotion run (`publishPackage: true`),
+not a Git tag trigger. The `publish` target validates the signed, promoted
+artifact without building or packing; `DotNetCoreCLI@2` then pushes it to
+nuget.org through an external NuGet service connection after release approval.
+The preview and promotion pipelines have not run yet, and administrator setup is
+still required; this is not evidence of production readiness.
+No pipeline runs local `init`; `initCI` remains retired and fails closed.
 The default local target is still `test`, which contacts Azure. See the
 [pipeline setup and cutover guide](docs/azure-pipelines.md) for administrator
 prerequisites and release authorization.

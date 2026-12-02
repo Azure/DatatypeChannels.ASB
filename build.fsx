@@ -124,18 +124,36 @@ module Pipeline =
     open System.Globalization
     open System.IO
     open System.IO.Compression
+    open System.Net
+    open System.Net.Http
+    open System.Net.Http.Headers
     open System.Security.Cryptography
+    open System.Text
     open System.Text.Json
     open System.Text.RegularExpressions
     open System.Xml.Linq
 
+    let [<Literal>] Repository = "Azure/DatatypeChannels.ASB"
+    let [<Literal>] Master = "refs/heads/master"
+    let [<Literal>] PackageId = "DatatypeChannels.ASB"
+    let [<Literal>] LibraryName = "DatatypeChannels.ASB.dll"
+    let [<Literal>] LibraryEntry = "lib/net10.0/DatatypeChannels.ASB.dll"
+    let [<Literal>] NuspecEntry = "DatatypeChannels.ASB.nuspec"
+    let [<Literal>] SignatureEntry = ".signature.p7s"
+    let [<Literal>] PreviewSuffix = "-preview"
+    let [<Literal>] PreviewDefinition = "DatatypeChannels.ASB-Preview"
+    let previewBuilds = "https://dev.azure.com/avs-oss/Public/_apis/build/builds"
+
     let canTest repository reason branch =
-        repository = "Azure/DatatypeChannels.ASB"
+        repository = Repository
         && List.contains reason ["IndividualCI"; "BatchedCI"; "Manual"]
-        && branch = "refs/heads/master"
+        && branch = Master
+
+    let canPromote repository reason branch =
+        canTest repository reason branch && reason = "Manual"
 
     let canRelease repository reason branch requested =
-        canTest repository reason branch && reason = "Manual"
+        canPromote repository reason branch
         && String.Equals(requested, "true", StringComparison.OrdinalIgnoreCase)
 
     let required name =
@@ -150,14 +168,37 @@ module Pipeline =
         | true, number -> number
         | _ -> failwithf "%s must be an unsigned 32-bit integer." name
 
-    let packageVersion (notes: string) buildNumber offset =
-        let version = Regex.Match(notes, @"(?m)^### (\d+)\.(\d+)\.\d+([-\+][^\s]+)?\s*$")
+    let releaseHeading (notes: string) =
+        let version = Regex.Match(notes, @"(?m)^### ([0-9]+)\.([0-9]+)\.[0-9]+([-\+][^\s]+)?\s*$")
         if not version.Success then failwith "No release version found in RELEASE_NOTES.md."
+        version.Groups[1].Value, version.Groups[2].Value, version.Groups[3].Value
+
+    let patchNumber buildNumber offset =
         let number = unsigned "BUILD_BUILDID" buildNumber
         if number = 0u then failwith "BUILD_BUILDID must be positive."
         let patch = uint64 number + uint64 (unsigned "PACKAGE_PATCH_OFFSET" offset)
-        if patch > uint64 UInt32.MaxValue then failwith "Package patch version overflow."
-        sprintf "%s.%s.%d%s" version.Groups.[1].Value version.Groups.[2].Value patch version.Groups.[3].Value
+        // Assembly and file version components stop at 65534.
+        if patch > 65534UL then failwith "Package patch version exceeds the 65534 assembly version limit."
+        patch
+
+    /// CI package version: RELEASE_NOTES major.minor, patch from the build, heading suffix kept.
+    let packageVersion notes buildNumber offset =
+        let major, minor, suffix = releaseHeading notes
+        sprintf "%s.%s.%d%s" major minor (patchNumber buildNumber offset) suffix
+
+    /// Preview and promotion version: the same, but only from a numeric X.Y.Z heading.
+    let releaseVersion notes buildNumber offset =
+        match releaseHeading notes with
+        | _, _, "" -> packageVersion notes buildNumber offset
+        | _ -> failwith "Preview and promotion require a numeric X.Y.Z heading in RELEASE_NOTES.md."
+
+    let previewOf (version: string) = version + PreviewSuffix
+
+    let stripPreview (previewVersion: string) =
+        if isNull previewVersion
+           || not (Regex.IsMatch(previewVersion, @"^[0-9]+\.[0-9]+\.[0-9]+-preview\z")) then
+            invalidOp "Expected an X.Y.N-preview package version."
+        previewVersion.Substring(0, previewVersion.Length - PreviewSuffix.Length)
 
     let namespaceFqdn (value: string) =
         if not (Regex.IsMatch(value, @"^[a-zA-Z0-9][a-zA-Z0-9-]*\.servicebus\.windows\.net$")) then
@@ -193,21 +234,22 @@ module Pipeline =
 
     let dotnet directory arguments = run directory "dotnet" arguments
     let solution = Path.Combine(root, "DatatypeChannels.ASB.sln")
-    let library = Path.Combine(root, "src/DatatypeChannels.ASB/DatatypeChannels.ASB.fsproj")
+    let libraryProject = Path.Combine(root, "src/DatatypeChannels.ASB/DatatypeChannels.ASB.fsproj")
     let artifactDirectory () = required "ARTIFACT_DIRECTORY" |> Path.GetFullPath
     let nugetConfig = Path.Combine(root, "NuGet.config")
 
+    let readNotes () = File.ReadAllText(Path.Combine(root, "RELEASE_NOTES.md"))
+
     let currentVersion () =
-        packageVersion (File.ReadAllText(Path.Combine(root, "RELEASE_NOTES.md")))
-            (required "BUILD_BUILDID") (required "PACKAGE_PATCH_OFFSET")
+        packageVersion (readNotes ()) (required "BUILD_BUILDID") (required "PACKAGE_PATCH_OFFSET")
+
+    let currentReleaseVersion () =
+        releaseVersion (readNotes ()) (required "BUILD_BUILDID") (required "PACKAGE_PATCH_OFFSET")
+
+    let currentPreviewVersion () = previewOf (currentReleaseVersion ())
 
     [<RequireQualifiedAccess>]
     module Signing =
-        let assertTrusted () =
-            if not (canTest (required "BUILD_REPOSITORY_NAME") (required "BUILD_REASON")
-                        (required "BUILD_SOURCEBRANCH")) then
-                invalidOp "Signing requires a trusted master run."
-
         let assertWindows () =
             if not (OperatingSystem.IsWindows()) then
                 invalidOp "OneBranch signing verification requires the approved Windows image."
@@ -235,17 +277,20 @@ if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporati
         let verifyPackage path =
             // Presence is only an early rejection. NuGet must verify the actual signature.
             use archive = ZipFile.OpenRead path
-            if isNull (archive.GetEntry(".signature.p7s")) then
+            if isNull (archive.GetEntry SignatureEntry) then
                 invalidOp "Expected a signed NuGet package; .signature.p7s is missing."
             dotnet root [ "nuget"; "verify"; "--all"; path ]
 
-    let signingDirectory () = artifactDirectory () + ".signing"
+    let signingDirectory (artifact: string) = Path.TrimEndingDirectorySeparator artifact + ".signing"
 
-    let assertBinaryVersion path =
-        let version = FileVersionInfo.GetVersionInfo(path).ProductVersion
-        let expected = (currentVersion ()).Split('+')[0]
-        if String.IsNullOrEmpty version || version.Split('+')[0] <> expected then
-            invalidOp "First-party binary version does not match this run."
+    // Sibling of the artifact so OneBranch never uploads or scans the unsigned preview package.
+    let previewDirectory (artifact: string) = Path.TrimEndingDirectorySeparator artifact + ".preview"
+
+    let assertAssemblyVersion (expected: string) (path: string) =
+        // ProductVersion carries SourceLink "+commit" metadata; the version itself must match exactly.
+        let product = FileVersionInfo.GetVersionInfo(path).ProductVersion
+        if String.IsNullOrEmpty product || product.Split('+')[0] <> expected then
+            invalidOp "First-party binary version does not match the expected version."
 
     let writeMetadata () =
         let notes = File.ReadAllLines(Path.Combine(root, "RELEASE_NOTES.md"))
@@ -267,54 +312,73 @@ if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporati
                 Directory.CreateDirectory(Path.GetDirectoryName target) |> ignore
                 File.Copy(file, target, false)
 
-    let packageIdentity path =
+    let inspect (path: string) (action: ZipArchive -> 'T) : 'T =
         use archive = ZipFile.OpenRead path
-        let entry = archive.GetEntry("DatatypeChannels.ASB.nuspec")
+        action archive
+
+    let entryBytes (entry: ZipArchiveEntry) =
         use stream = entry.Open()
-        let document = XDocument.Load stream
-        let value name =
-            document.Descendants()
-            |> Seq.find (fun node -> node.Name.LocalName = name)
-            |> fun node -> node.Value
-        value "id", value "version"
+        use buffer = new MemoryStream()
+        stream.CopyTo buffer
+        buffer.ToArray()
+
+    let assertUniqueEntries (archive: ZipArchive) =
+        // ZIP permits repeated names, and readers disagree on which copy wins.
+        let names = archive.Entries |> Seq.map (fun entry -> entry.FullName.ToUpperInvariant())
+        if Seq.length (Seq.distinct names) <> archive.Entries.Count then
+            invalidOp "Archive contains duplicate entry names."
+
+    let assertUnsigned (archive: ZipArchive) =
+        if not (isNull (archive.GetEntry SignatureEntry)) then
+            invalidOp "Preview packages must be unsigned; promotion signs them."
+
+    let packageIdentity path =
+        inspect path (fun archive ->
+            assertUniqueEntries archive
+            let entry = archive.GetEntry NuspecEntry
+            if isNull entry then invalidOp "Package has no DatatypeChannels.ASB.nuspec."
+            use stream = entry.Open()
+            let document = XDocument.Load stream
+            let value name =
+                match document.Descendants() |> Seq.filter (fun node -> node.Name.LocalName = name) |> Seq.toList with
+                | [ node ] -> node.Value
+                | _ -> invalidOp (sprintf "Package manifest must contain exactly one %s." name)
+            value "id", value "version")
 
     let packageFile (directory: string) version =
         let expected = Path.Combine(directory, $"DatatypeChannels.ASB.{version}.nupkg")
         if Directory.GetFiles(directory, "*.nupkg") <> [|expected|] then
             failwith "Expected exactly the package produced by this run."
-        if packageIdentity expected <> ("DatatypeChannels.ASB", version) then
+        if packageIdentity expected <> (PackageId, version) then
             failwith "Package identity does not match this run."
         expected
+
+    let hashBytes (content: byte[]) = SHA256.HashData content |> Convert.ToHexString
 
     let packageHash path =
         use stream = File.OpenRead path
         SHA256.HashData stream |> Convert.ToHexString
 
     let assertPackagedLibrary testLibrary package =
-        use archive = ZipFile.OpenRead package
-        use assembly = archive.GetEntry("lib/net10.0/DatatypeChannels.ASB.dll").Open()
-        let packagedHash = SHA256.HashData assembly |> Convert.ToHexString
-        let testedHash = packageHash testLibrary
-        if packagedHash <> testedHash then
+        let packagedHash = inspect package (fun archive -> archive.GetEntry LibraryEntry |> entryBytes |> hashBytes)
+        if packagedHash <> packageHash testLibrary then
             failwith "The package library differs from the integration test library."
 
     let assertTestLibrary artifact package =
-        assertPackagedLibrary (Path.Combine(artifact, "tests/DatatypeChannels.ASB.dll")) package
+        assertPackagedLibrary (Path.Combine(artifact, "tests", LibraryName)) package
 
-    let verifyArtifact artifact =
-        let package = packageFile (Path.Combine(artifact, "nuget")) (currentVersion ())
+    let sealedPackage version artifact =
+        let package = packageFile (Path.Combine(artifact, "nuget")) version
         let expectedHash = File.ReadAllText(Path.Combine(artifact, "package.sha256")).Trim()
         if packageHash package <> expectedHash then failwith "Package hash differs from the build artifact."
-        assertTestLibrary artifact package
         package
 
-    let verifySignedArtifact artifact =
-        let package = verifyArtifact artifact
-        Signing.verifyPackage package
-        for name in [ "DatatypeChannels.ASB.dll"; "DatatypeChannels.ASB.Tests.dll" ] do
-            let path = Path.Combine(artifact, "tests", name)
-            assertBinaryVersion path
-            Signing.verifyBinary path
+    /// The unsigned preview drop: sealed X.Y.N-preview package whose DLL is the tested X.Y.N DLL.
+    let verifyPreviewArtifact version artifact =
+        let package = sealedPackage (previewOf version) artifact
+        inspect package assertUnsigned
+        assertTestLibrary artifact package
+        assertAssemblyVersion version (Path.Combine(artifact, "tests", LibraryName))
         package
 
     let stageReleaseTools artifact =
@@ -322,102 +386,36 @@ if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporati
         for relativePath in ["build.fsx"; "global.json"; "NuGet.config"; "RELEASE_NOTES.md"] do
             File.Copy(Path.Combine(root, relativePath), Path.Combine(artifact, relativePath), true)
 
-    let stageArtifact artifact =
-        let package = packageFile (Path.Combine(artifact, "nuget")) (currentVersion ())
+    /// Shared by ci-stage and preview-stage; version is the expected package version.
+    let stageArtifact version artifact =
+        let package = packageFile (Path.Combine(artifact, "nuget")) version
         stageTestBinaries artifact
         assertTestLibrary artifact package
         File.WriteAllText(Path.Combine(artifact, "package.sha256"), packageHash package)
         stageReleaseTools artifact
 
-    let prepareBinarySigning artifact =
-        Signing.assertTrusted ()
-        Signing.assertWindows ()
-        let directory = signingDirectory ()
-        for path in [ directory; artifact ] do
-            if Directory.Exists path
-               && not (Directory.EnumerateFileSystemEntries(path) |> Seq.isEmpty) then
-                invalidOp "Official compilation requires empty artifact and signing directories."
-        Directory.CreateDirectory directory |> ignore
-        for project, name in
-            [ "src/DatatypeChannels.ASB", "DatatypeChannels.ASB.dll"
-              "tests/DatatypeChannels.ASB.Tests", "DatatypeChannels.ASB.Tests.dll" ] do
-            let source = Path.Combine(root, project, "bin/Release/net10.0", name)
-            assertBinaryVersion source
-            File.Copy(source, Path.Combine(directory, name), false)
-
-    let verifySigningBinaries () =
-        let directory = signingDirectory ()
-        if not (Directory.Exists directory) then
-            invalidOp "First-party signing directory is missing; resume targets never rebuild."
-        let expected =
-            [ "DatatypeChannels.ASB.dll"; "DatatypeChannels.ASB.Tests.dll" ]
-            |> List.map (fun name -> Path.Combine(directory, name))
-            |> Set.ofList
-        let actual = Directory.GetFiles(directory, "*", SearchOption.AllDirectories) |> Set.ofArray
-        if actual <> expected then
-            invalidOp "Signing input must contain exactly the two first-party DLLs."
-        for path in expected do
-            assertBinaryVersion path
-            Signing.verifyBinary path
-
-    let copySignedBinaries () =
-        for project, names in
-            [ "src/DatatypeChannels.ASB", [ "DatatypeChannels.ASB.dll" ]
-              "tests/DatatypeChannels.ASB.Tests",
-                  [ "DatatypeChannels.ASB.dll"; "DatatypeChannels.ASB.Tests.dll" ] ] do
-            for relative in [ "bin/Release/net10.0"; "bin/Release/net10.0/publish" ] do
-                for name in names do
-                    let destination = Path.Combine(root, project, relative, name)
-                    if not (File.Exists destination) then
-                        invalidOp "Compiled output is missing; resume targets never rebuild."
-                    File.Copy(Path.Combine(signingDirectory (), name), destination, true)
-
-    let packLibrary artifact =
+    let packLibrary (properties: string list) artifact =
         let packages = Path.Combine(artifact, "nuget")
         dotnet root
-            [ "pack"; library; "-c"; "Release"; "--no-build"; "--no-restore"; "--output"; packages ]
-
-    let packSignedBinaries artifact =
-        Signing.assertTrusted ()
-        verifySigningBinaries ()
-        if Directory.Exists(Path.Combine(artifact, "nuget")) then
-            invalidOp "Refusing to repack existing official packages; start a fresh build."
-        copySignedBinaries ()
-        packLibrary artifact
-        let package = packageFile (Path.Combine(artifact, "nuget")) (currentVersion ())
-        let signedLibrary = Path.Combine(signingDirectory (), "DatatypeChannels.ASB.dll")
-        assertPackagedLibrary signedLibrary package
-
-    let stageSignedArtifact artifact =
-        Signing.assertTrusted ()
-        if File.Exists(Path.Combine(artifact, "package.sha256")) then
-            invalidOp "Refusing to restage a sealed official artifact."
-        verifySigningBinaries ()
-        let package = packageFile (Path.Combine(artifact, "nuget")) (currentVersion ())
-        Signing.verifyPackage package
-        // Check ordinary and publish outputs; no stale first-party copy may reach the drop.
-        let tests = Path.Combine(root, "tests/DatatypeChannels.ASB.Tests/bin/Release/net10.0")
-        for name in [ "DatatypeChannels.ASB.dll"; "DatatypeChannels.ASB.Tests.dll" ] do
-            let signedHash = packageHash (Path.Combine(signingDirectory (), name))
-            for path in Directory.GetFiles(tests, name, SearchOption.AllDirectories) do
-                if packageHash path <> signedHash then
-                    invalidOp "Test output differs from the verified signed binary."
-        stageArtifact artifact
-        verifySignedArtifact artifact |> ignore
+            ([ "pack"; libraryProject; "-c"; "Release"; "--no-build"; "--no-restore"; "--output"; packages ]
+             @ properties)
 
     let assertTrusted () =
         if not (canTest (required "BUILD_REPOSITORY_NAME") (required "BUILD_REASON")
                     (required "BUILD_SOURCEBRANCH")) then
-            failwith "Integration requires a trusted master run."
+            failwith "Preview integration and publication require a trusted master run."
         // Require code already reviewed on master before Azure login.
         run root "git" ["merge-base"; "--is-ancestor"; "HEAD"; "origin/master"]
+
+    let assertPromotion () =
+        if not (canPromote (required "BUILD_REPOSITORY_NAME") (required "BUILD_REASON")
+                    (required "BUILD_SOURCEBRANCH")) then
+            invalidOp "Promotion requires a trusted manual master run."
 
     let assertRelease () =
         if not (canRelease (required "BUILD_REPOSITORY_NAME") (required "BUILD_REASON")
                     (required "BUILD_SOURCEBRANCH") (required "RELEASE_REQUESTED")) then
             failwith "Publishing requires explicit opt-in on a manual master run."
-        if required "INTEGRATION_SUCCEEDED" <> "true" then
-            failwith "Publishing requires successful integration from this run."
 
     let assertResults (directory: string) =
         let files = Directory.GetFiles(directory, "*.trx")
@@ -430,10 +428,7 @@ if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporati
             if total <= 0 || count "executed" <> total || count "failed" <> 0 || count "passed" <> total then
                 failwith "Integration must execute and pass every test."
 
-    let testArtifact artifact =
-        // FAKE supports --single-target; the privileged boundary must still fail closed.
-        assertTrusted ()
-        verifySignedArtifact artifact |> ignore
+    let runIntegration artifact =
         let directory = Path.Combine(artifact, "tests")
         let settings = Path.Combine(directory, "local.settings.json")
         let results = Path.Combine(artifact, "results")
@@ -448,10 +443,484 @@ if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporati
         finally
             File.Delete settings
 
+    let testPreview version artifact =
+        verifyPreviewArtifact version artifact |> ignore
+        runIntegration artifact
+
+    let previewFeed (value: string) =
+        let pattern = @"^https://pkgs\.dev\.azure\.com/avs-oss/([A-Za-z0-9._-]+/)?_packaging/[A-Za-z0-9._-]+/nuget/v3/index\.json\z"
+        if isNull value || not (Regex.IsMatch(value, pattern)) then
+            invalidOp "PREVIEW_FEED must be an avs-oss Azure Artifacts NuGet v3 feed URL."
+        value
+
+    let feedConfig (feed: string) (token: string) =
+        let add (key: string) (value: string) =
+            XElement(XName.Get "add", XAttribute(XName.Get "key", key), XAttribute(XName.Get "value", value))
+        let sources = XElement(XName.Get "packageSources", XElement(XName.Get "clear"), add "preview" feed)
+        let credentials =
+            XElement(XName.Get "packageSourceCredentials",
+                XElement(XName.Get "preview", add "Username" "avs-oss", add "ClearTextPassword" token))
+        XElement(XName.Get "configuration", sources, credentials).ToString()
+
+    /// The token exists only in a private temp config for the action, never in the repo or arguments.
+    let withFeedConfig (feed: string) (token: string) (action: string -> unit) =
+        let directory = Directory.CreateTempSubdirectory("dtc-feed-").FullName
+        try
+            let config = Path.Combine(directory, "NuGet.config")
+            File.WriteAllText(config, feedConfig feed token)
+            action config
+        finally
+            Directory.Delete(directory, true)
+
+    let publishPreview version artifact =
+        let feed = previewFeed (required "PREVIEW_FEED")
+        let token = required "PREVIEW_FEED_TOKEN"
+        let package = verifyPreviewArtifact version artifact
+        assertResults (Path.Combine(artifact, "results"))
+        withFeedConfig feed token (fun config ->
+            // Azure Artifacts ignores the API key value but NuGet requires one; credentials come from config.
+            dotnet root [ "nuget"; "push"; package; "--source"; "preview"; "--api-key"; "az"; "--configfile"; config ])
+
+    /// Provenance written by promote-fetch; every later promotion and release step reads it.
+    type Promotion =
+        { PreviewRunId: uint32
+          SourceVersion: string
+          PreviewVersion: string
+          PreviewSha256: string
+          Version: string }
+
+    let jsonOptions = JsonSerializerOptions(JsonSerializerDefaults.Web, WriteIndented = true)
+    let promotionFile artifact = Path.Combine(artifact, "promotion.json")
+
+    let writePromotion artifact (promotion: Promotion) =
+        File.WriteAllText(promotionFile artifact, JsonSerializer.Serialize(promotion, jsonOptions))
+
+    let readPromotion artifact =
+        let promotion = JsonSerializer.Deserialize<Promotion>(File.ReadAllText(promotionFile artifact), jsonOptions)
+        if stripPreview promotion.PreviewVersion <> promotion.Version then
+            invalidOp "promotion.json versions are inconsistent."
+        promotion
+
+    /// The value at a property path; None when any segment is missing or not an object.
+    let tryJsonProperty (path: string list) (element: JsonElement) =
+        let child (node: JsonElement option) (name: string) =
+            match node with
+            | Some value when value.ValueKind = JsonValueKind.Object ->
+                match value.TryGetProperty name with
+                | true, found -> Some found
+                | _ -> None
+            | _ -> None
+        path |> List.fold child (Some element)
+
+    let tryJsonText (path: string list) (element: JsonElement) =
+        match tryJsonProperty path element with
+        | Some value when value.ValueKind = JsonValueKind.String -> Some (value.GetString())
+        | _ -> None
+
+    let tryJsonUInt32 (path: string list) (element: JsonElement) =
+        match tryJsonProperty path element with
+        | Some value when value.ValueKind = JsonValueKind.Number ->
+            match value.TryGetUInt32() with
+            | true, number -> Some number
+            | _ -> None
+        | _ -> None
+
+    let jsonPath (path: string list) = String.concat "." path
+
+    /// Required text; a missing field names its path rather than raising KeyNotFoundException.
+    let jsonText (path: string list) (element: JsonElement) =
+        match tryJsonText path element with
+        | Some text -> text
+        | None -> invalidOp (sprintf "Azure DevOps response has no %s." (jsonPath path))
+
+    let sameText (expected: string) (actual: string) =
+        String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase)
+
+    /// None when the text at path is present and accepted; otherwise the reason to reject.
+    let fieldFailure (label: string) (path: string list) (accepted: string -> bool) (root: JsonElement) =
+        match tryJsonText path root with
+        | None -> Some (jsonPath path + " missing")
+        | Some value when accepted value -> None
+        | Some _ -> Some label
+
+    let runIdFailure (runId: uint32) (root: JsonElement) =
+        match tryJsonUInt32 [ "id" ] root with
+        | None -> Some "id missing"
+        | Some found when found = runId -> None
+        | Some _ -> Some "run id"
+
+    let isPreviewReason (reason: string) =
+        [ "IndividualCI"; "BatchedCI"; "Manual" ] |> List.exists (fun trusted -> sameText trusted reason)
+
+    /// Validates an Azure DevOps build record of the trusted preview definition; returns its commit.
+    // GitHub-hosted runs identify the repository by repository.id (owner/name); there is no name.
+    let previewRunCommit (runId: uint32) (json: string) =
+        use document = JsonDocument.Parse json
+        let root = document.RootElement
+        let failures =
+            [ runIdFailure runId root
+              fieldFailure "status" [ "status" ] (sameText "completed") root
+              fieldFailure "result" [ "result" ] (sameText "succeeded") root
+              fieldFailure "definition" [ "definition"; "name" ] (fun name -> name = PreviewDefinition) root
+              fieldFailure "repository" [ "repository"; "id" ] (fun repository -> repository = Repository) root
+              fieldFailure "repository type" [ "repository"; "type" ] (sameText "GitHub") root
+              fieldFailure "branch" [ "sourceBranch" ] (fun branch -> branch = Master) root
+              fieldFailure "reason" [ "reason" ] isPreviewReason root ]
+            |> List.choose id
+        if not failures.IsEmpty then
+            invalidOp (sprintf "Preview run %d cannot be promoted (%s)." runId (String.concat ", " failures))
+        match tryJsonText [ "sourceVersion" ] root with
+        | Some commit when Regex.IsMatch(commit, @"^[0-9a-f]{40}\z") -> commit
+        | _ -> invalidOp "Preview run has no source commit."
+
+    // Names in .pipelines/azure-pipelines-preview.yml; the check suite pins them to the YAML.
+    let [<Literal>] BuildStage = "build"
+    let [<Literal>] IntegrationStage = "integration"
+    let [<Literal>] IntegrationJob = "integration"
+    let [<Literal>] IntegrationTask = "Test the preview drop against the existing Service Bus namespace"
+    let [<Literal>] PublishTask = "Publish the tested preview to the preview feed"
+    // Azure DevOps identifies a job record as <stage>.<job>.__default.
+    let integrationJobIdentifier = $"{IntegrationStage}.{IntegrationJob}.__default"
+
+    /// The fields of an Azure DevOps build timeline record that promotion checks.
+    type TimelineRecord =
+        { RecordId: string
+          ParentId: string option
+          RecordType: string
+          Identifier: string option
+          Name: string option
+          State: string option
+          Result: string option }
+
+    let timelineRecord (element: JsonElement) =
+        { RecordId = jsonText [ "id" ] element
+          ParentId = tryJsonText [ "parentId" ] element
+          RecordType = jsonText [ "type" ] element
+          Identifier = tryJsonText [ "identifier" ] element
+          Name = tryJsonText [ "name" ] element
+          State = tryJsonText [ "state" ] element
+          Result = tryJsonText [ "result" ] element }
+
+    let timelineRecords (json: string) =
+        use document = JsonDocument.Parse json
+        match tryJsonProperty [ "records" ] document.RootElement with
+        | Some records when records.ValueKind = JsonValueKind.Array ->
+            [ for record in records.EnumerateArray() -> timelineRecord record ]
+        | _ -> invalidOp "Azure DevOps timeline has no records."
+
+    let hasText (comparison: StringComparison) (expected: string) (value: string option) =
+        value |> Option.exists (fun text -> String.Equals(expected, text, comparison))
+
+    let succeededRecord (record: TimelineRecord) =
+        hasText StringComparison.OrdinalIgnoreCase "completed" record.State
+        && hasText StringComparison.OrdinalIgnoreCase "succeeded" record.Result
+
+    /// Why the records found for one required step do not prove it ran and succeeded.
+    let stepFailure (label: string) (found: TimelineRecord list) =
+        match found with
+        | [ record ] when succeededRecord record -> None
+        | [ record ] ->
+            Some (sprintf "%s %s/%s" label (defaultArg record.State "no state") (defaultArg record.Result "no result"))
+        | [] -> Some (label + " missing")
+        | _ -> Some (label + " ambiguous")
+
+    let recordsOf (recordType: string) (records: TimelineRecord list) =
+        records |> List.filter (fun record -> sameText recordType record.RecordType)
+
+    let identified (identifier: string) (records: TimelineRecord list) =
+        records |> List.filter (fun record -> hasText StringComparison.OrdinalIgnoreCase identifier record.Identifier)
+
+    let taskFailure (job: TimelineRecord list) (name: string) (tasks: TimelineRecord list) =
+        let found = tasks |> List.filter (fun task -> hasText StringComparison.Ordinal name task.Name)
+        match stepFailure $"task '{name}'" found, job, found with
+        | Some failure, _, _ -> Some failure
+        | None, [ parent ], [ task ] when task.ParentId = Some parent.RecordId -> None
+        | None, _, _ -> Some $"task '{name}' outside job {integrationJobIdentifier}"
+
+    /// Why a timeline does not prove the build, integration and publication steps all succeeded.
+    let timelineFailures (records: TimelineRecord list) =
+        let stages = recordsOf "Stage" records
+        let job = recordsOf "Job" records |> identified integrationJobIdentifier
+        let tasks = recordsOf "Task" records
+        [ stepFailure $"stage {BuildStage}" (identified BuildStage stages)
+          stepFailure $"stage {IntegrationStage}" (identified IntegrationStage stages)
+          stepFailure $"job {integrationJobIdentifier}" job
+          taskFailure job IntegrationTask tasks
+          taskFailure job PublishTask tasks ]
+        |> List.choose id
+
+    /// A manual run can deselect integration and still succeed with a build-stage drop; reject that.
+    let assertPreviewTimeline (runId: uint32) (json: string) =
+        match timelineFailures (timelineRecords json) with
+        | [] -> ()
+        | failures ->
+            invalidOp (sprintf "Preview run %d was not integration-tested and published (%s)."
+                           runId (String.concat ", " failures))
+
+    let dropUrl (json: string) =
+        use document = JsonDocument.Parse json
+        let root = document.RootElement
+        if jsonText [ "name" ] root <> "drop" then invalidOp "Preview run artifact is not the drop."
+        match Uri.TryCreate(jsonText [ "resource"; "downloadUrl" ] root, UriKind.Absolute) with
+        | true, uri when uri.Scheme = Uri.UriSchemeHttps && uri.IsDefaultPort
+                         && (uri.Host = "dev.azure.com" || uri.Host.EndsWith(".artifacts.visualstudio.com")) -> uri
+        | _ -> invalidOp "Preview drop download URL is not an Azure DevOps HTTPS URL."
+
+    let dropPath (target: string) (relative: string) =
+        let segments = relative.Split([| '/'; '\\' |])
+        let path = Path.GetFullPath(Path.Combine(target, relative))
+        if Path.IsPathRooted relative || relative.Contains ':' || Array.contains ".." segments
+           || not (path.StartsWith(target + string Path.DirectorySeparatorChar, StringComparison.Ordinal)) then
+            invalidOp "Preview drop contains an unsafe path."
+        path
+
+    let extractDrop (destination: string) (zip: Stream) =
+        use archive = new ZipArchive(zip, ZipArchiveMode.Read)
+        assertUniqueEntries archive
+        // Azure DevOps wraps a downloaded artifact in a folder named after it.
+        let wrapped (entry: ZipArchiveEntry) = entry.FullName.StartsWith("drop/", StringComparison.Ordinal)
+        let prefix = if Seq.forall wrapped archive.Entries then "drop/" else ""
+        let target = Path.GetFullPath destination
+        for entry in archive.Entries |> Seq.filter (fun entry -> entry.FullName <> prefix) do
+            let path = dropPath target (entry.FullName.Substring prefix.Length)
+            if entry.FullName.EndsWith "/" then Directory.CreateDirectory path |> ignore
+            else
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                entry.ExtractToFile(path, false)
+
+    let readAll (get: Uri -> Stream) (uri: Uri) =
+        use stream = get uri
+        use reader = new StreamReader(stream)
+        reader.ReadToEnd()
+
+    let download (get: Uri -> Stream) (uri: Uri) (path: string) =
+        use source = get uri
+        use target = new FileStream(path, FileMode.CreateNew)
+        source.CopyTo target
+
+    let extractDropFile (destination: string) (zip: string) =
+        use stream = File.OpenRead zip
+        extractDrop destination stream
+
+    /// Validates the preview run and its timeline before downloading anything, then extracts its drop.
+    let fetchDrop (get: Uri -> Stream) (runId: uint32) (work: string) =
+        let commit = previewRunCommit runId (readAll get (Uri $"{previewBuilds}/{runId}?api-version=7.1"))
+        assertPreviewTimeline runId (readAll get (Uri $"{previewBuilds}/{runId}/timeline?api-version=7.1"))
+        let url = dropUrl (readAll get (Uri $"{previewBuilds}/{runId}/artifacts?artifactName=drop&api-version=7.1"))
+        let zip = Path.Combine(work, "drop.zip")
+        download get url zip
+        let drop = Path.Combine(work, "drop")
+        extractDropFile drop zip
+        commit, drop
+
+    /// The single sealed, unsigned X.Y.N-preview package of a preview drop: path and version.
+    let previewPackage (drop: string) =
+        let path =
+            match Directory.GetFiles(Path.Combine(drop, "nuget"), "*.nupkg") with
+            | [| path |] -> path
+            | _ -> invalidOp "Preview drop must contain exactly one package."
+        let id, previewVersion = packageIdentity path
+        stripPreview previewVersion |> ignore
+        if id <> PackageId || Path.GetFileName path <> $"{PackageId}.{previewVersion}.nupkg" then
+            invalidOp "Preview package identity does not match DatatypeChannels.ASB."
+        if packageHash path <> File.ReadAllText(Path.Combine(drop, "package.sha256")).Trim() then
+            invalidOp "Preview package hash differs from its drop."
+        inspect path assertUnsigned
+        path, previewVersion
+
+    let extractLibrary (package: string) (destination: string) =
+        inspect package (fun archive ->
+            match archive.GetEntry LibraryEntry with
+            | null -> invalidOp "Package has no lib/net10.0 first-party library."
+            | entry -> entry.ExtractToFile(destination, false))
+
+    let createdDirectory (path: string) = (Directory.CreateDirectory path).FullName
+
+    /// promote-fetch: preview copy, DLL to sign and provenance; HTTP is injected through get.
+    let fetchPreview (get: Uri -> Stream) (runId: uint32) (artifact: string) =
+        let work = Directory.CreateTempSubdirectory("dtc-preview-").FullName
+        try
+            let commit, drop = fetchDrop get runId work
+            let package, previewVersion = previewPackage drop
+            let version = stripPreview previewVersion
+            let library = Path.Combine(createdDirectory (signingDirectory artifact), LibraryName)
+            extractLibrary package library
+            assertAssemblyVersion version library
+            let copy = Path.Combine(createdDirectory (previewDirectory artifact), Path.GetFileName package)
+            File.Copy(package, copy, false)
+            let promotion =
+                { PreviewRunId = runId; SourceVersion = commit; PreviewVersion = previewVersion
+                  PreviewSha256 = packageHash copy; Version = version }
+            writePromotion (createdDirectory artifact) promotion
+            promotion
+        finally
+            Directory.Delete(work, true)
+
+    let azureDevOps (client: HttpClient) (token: string) (uri: Uri) : Stream =
+        use request = new HttpRequestMessage(HttpMethod.Get, uri)
+        request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
+        let response = client.Send(request, HttpCompletionOption.ResponseHeadersRead)
+        // A rejected token yields a 203 sign-in page, so require exactly 200.
+        if response.StatusCode <> HttpStatusCode.OK then
+            response.Dispose()
+            invalidOp (sprintf "Azure DevOps returned HTTP %d for %s." (int response.StatusCode) uri.AbsolutePath)
+        response.Content.ReadAsStream()
+
+    let assertEmpty (paths: string list) =
+        for path in paths do
+            if Directory.Exists path && not (Seq.isEmpty (Directory.EnumerateFileSystemEntries path)) then
+                invalidOp "Promotion requires empty artifact, signing and preview directories."
+
+    let promoteFetch artifact =
+        assertPromotion ()
+        Signing.assertWindows ()
+        assertEmpty [ artifact; signingDirectory artifact; previewDirectory artifact ]
+        let runId = unsigned "PREVIEW_RUN_ID" (required "PREVIEW_RUN_ID")
+        let token = required "AVS_OSS_TOKEN"
+        use client = new HttpClient(Timeout = TimeSpan.FromMinutes 10.0)
+        let promotion = fetchPreview (azureDevOps client token) runId artifact
+        printfn "Fetched %s from preview run %d (%s); promoting as %s."
+            promotion.PreviewVersion runId promotion.SourceVersion promotion.Version
+
+    let versionElement (version: string) = $"<version>{version}</version>"
+
+    // Latin-1 maps each byte to one char, so this ASCII edit leaves every other byte untouched.
+    let replaceVersion (promotion: Promotion) (allowed: int list) (content: byte[]) =
+        let text = Encoding.Latin1.GetString content
+        let source = versionElement promotion.PreviewVersion
+        if not (List.contains (text.Split(source).Length - 1) allowed) then
+            invalidOp "Package metadata must carry the preview version exactly once."
+        Encoding.Latin1.GetBytes(text.Replace(source, versionElement promotion.Version))
+
+    let isCoreProperties (name: string) =
+        name.StartsWith("package/services/metadata/core-properties/", StringComparison.Ordinal)
+        && name.EndsWith(".psmdcp", StringComparison.Ordinal)
+
+    let promotedContent (signedLibrary: byte[]) (promotion: Promotion) (name: string) (content: byte[]) =
+        match name with
+        | LibraryEntry -> signedLibrary
+        | NuspecEntry -> replaceVersion promotion [ 1 ] content
+        | _ when isCoreProperties name -> replaceVersion promotion [ 0; 1 ] content
+        | _ -> content
+
+    /// Copies the preview entry by entry in order; only the DLL and version metadata change.
+    let repack (signedLibrary: byte[]) (promotion: Promotion) (source: Stream) (target: Stream) =
+        use input = new ZipArchive(source, ZipArchiveMode.Read, true)
+        assertUniqueEntries input
+        assertUnsigned input
+        for name in [ NuspecEntry; LibraryEntry ] do
+            if isNull (input.GetEntry name) then invalidOp (sprintf "Preview package has no %s." name)
+        use output = new ZipArchive(target, ZipArchiveMode.Create, true)
+        for entry in input.Entries do
+            let content = promotedContent signedLibrary promotion entry.FullName (entryBytes entry)
+            let copy = output.CreateEntry entry.FullName
+            copy.LastWriteTime <- entry.LastWriteTime
+            use stream = copy.Open()
+            stream.Write(content, 0, content.Length)
+
+    let normalizedManifest (expected: string) (content: byte[]) =
+        use stream = new MemoryStream(content)
+        let document = XDocument.Load(stream, LoadOptions.PreserveWhitespace)
+        let versions =
+            document.Descendants() |> Seq.filter (fun node -> node.Name.LocalName = "version") |> Seq.toList
+        if versions |> List.forall (fun node -> node.Value = expected) then
+            versions |> List.iter (fun node -> node.Value <- "")
+            Some document
+        else None
+
+    let sameManifest (promotion: Promotion) (before: byte[]) (after: byte[]) =
+        match normalizedManifest promotion.PreviewVersion before, normalizedManifest promotion.Version after with
+        | Some preview, Some promoted -> XNode.DeepEquals(preview, promoted)
+        | _ -> false
+
+    let promotedEntryMatches signedHash (promotion: Promotion) (name: string) (before: byte[]) (after: byte[]) =
+        match name with
+        | LibraryEntry -> hashBytes after = signedHash
+        | NuspecEntry -> sameManifest promotion before after
+        | _ when isCoreProperties name -> sameManifest promotion before after
+        | _ -> before = after
+
+    let entryNames (archive: ZipArchive) = archive.Entries |> Seq.map (fun entry -> entry.FullName) |> Set.ofSeq
+
+    /// The promoted package equals the preview except for signatures, the signed DLL and the version.
+    let assertPromoted (preview: string) (final: string) (signedHash: string) (promotion: Promotion) =
+        inspect preview (fun before ->
+            inspect final (fun after ->
+                assertUniqueEntries before
+                assertUniqueEntries after
+                if entryNames before <> Set.remove SignatureEntry (entryNames after) then
+                    invalidOp "Promoted package entries differ from the preview."
+                for entry in before.Entries do
+                    let promoted = entryBytes (after.GetEntry entry.FullName)
+                    if not (promotedEntryMatches signedHash promotion entry.FullName (entryBytes entry) promoted) then
+                        invalidOp (sprintf "Promoted entry %s differs from the preview." entry.FullName)))
+
+    let signedLibrary artifact =
+        let directory = signingDirectory artifact
+        let library = Path.Combine(directory, LibraryName)
+        if not (Directory.Exists directory)
+           || Directory.GetFiles(directory, "*", SearchOption.AllDirectories) <> [| library |] then
+            invalidOp "Signing input must contain exactly the fetched first-party DLL; run promote-fetch first."
+        library
+
+    let previewCopy artifact (promotion: Promotion) =
+        let directory = previewDirectory artifact
+        let expected = Path.Combine(directory, $"{PackageId}.{promotion.PreviewVersion}.nupkg")
+        if not (Directory.Exists directory)
+           || Directory.GetFiles(directory, "*", SearchOption.AllDirectories) <> [| expected |]
+           || packageHash expected <> promotion.PreviewSha256 then
+            invalidOp "The fetched preview package changed after promote-fetch."
+        expected
+
+    let verifyPackagedLibrary version package =
+        let directory = Directory.CreateTempSubdirectory("dtc-library-").FullName
+        try
+            let library = Path.Combine(directory, LibraryName)
+            extractLibrary package library
+            assertAssemblyVersion version library
+            Signing.verifyBinary library
+        finally
+            Directory.Delete(directory, true)
+
+    let writePromoted signedBytes promotion (preview: string) (final: string) =
+        use source = File.OpenRead preview
+        use target = new FileStream(final, FileMode.CreateNew)
+        repack signedBytes promotion source target
+
+    let packPromotion artifact =
+        assertPromotion ()
+        let packages = Path.Combine(artifact, "nuget")
+        if Directory.Exists packages then
+            invalidOp "Refusing to repack an existing promoted package; start a fresh run."
+        let library = signedLibrary artifact
+        let promotion = readPromotion artifact
+        assertAssemblyVersion promotion.Version library
+        Signing.verifyBinary library
+        let preview = previewCopy artifact promotion
+        let final = Path.Combine(createdDirectory packages, $"{PackageId}.{promotion.Version}.nupkg")
+        writePromoted (File.ReadAllBytes library) promotion preview final
+        assertPromoted preview final (packageHash library) promotion
+
+    let stagePromotion artifact =
+        assertPromotion ()
+        if File.Exists(Path.Combine(artifact, "package.sha256")) then
+            invalidOp "Refusing to restage a sealed promoted artifact."
+        let library = signedLibrary artifact
+        let promotion = readPromotion artifact
+        let package = packageFile (Path.Combine(artifact, "nuget")) promotion.Version
+        Signing.verifyPackage package
+        assertPromoted (previewCopy artifact promotion) package (packageHash library) promotion
+        verifyPackagedLibrary promotion.Version package
+        File.WriteAllText(Path.Combine(artifact, "package.sha256"), packageHash package)
+        stageReleaseTools artifact
+
     let preparePublication artifact =
         assertRelease ()
-        let package = verifySignedArtifact artifact
-        // The governed OneBranch push task owns feed credentials; do not hide a raw push in a script.
+        // This job's BUILD_BUILDID belongs to the msazure run; the version comes from promotion.json.
+        let promotion = readPromotion artifact
+        let package = sealedPackage promotion.Version artifact
+        Signing.verifyPackage package
+        verifyPackagedLibrary promotion.Version package
         printfn "Validated %s (SHA256 %s)." (Path.GetFileName package) (packageHash package)
         printfn "Ready for the governed OneBranch push task. This target does not publish packages."
 
@@ -581,52 +1050,64 @@ Target.create "ci-build" (fun _ ->
         [ "publish"; Pipeline.solution; "-c"; "Release"; "--no-restore"; $"-p:Version={version}" ]
 )
 
-Target.description "Pack the already compiled library without building or restoring."
-Target.create "ci-package" (fun _ -> Pipeline.packLibrary (Pipeline.artifactDirectory ()))
+Target.description "Pack the compiled library as X.Y.N without building or restoring."
+Target.create "ci-package" (fun _ -> Pipeline.packLibrary [] (Pipeline.artifactDirectory ()))
 
-Target.description "Stage package, matching test binaries, hash and this entrypoint into the 1ES drop."
-Target.create "ci-stage" (fun _ -> Pipeline.stageArtifact (Pipeline.artifactDirectory ()))
+Target.description "Stage the X.Y.N package, matching test binaries, hash and this entrypoint into the drop."
+Target.create "ci-stage" (fun _ ->
+    Pipeline.stageArtifact (Pipeline.currentVersion ()) (Pipeline.artifactDirectory ()))
 
-Target.description "Build/check/package graph without Azure or publication credentials."
+Target.description "Unsigned PR build/check/package graph without Azure or publication credentials."
 Target.create "ci" ignore
 
-Target.description "Require trusted master on the Windows image that verifies OneBranch signing."
-Target.create "signing-preflight" (fun _ ->
-    Pipeline.Signing.assertTrusted ()
-    Pipeline.Signing.assertWindows ()
+Target.description "Require a numeric RELEASE_NOTES.md base for X.Y.N-preview before building."
+Target.create "preview-preflight" (fun _ -> Pipeline.currentPreviewVersion () |> ignore)
+
+Target.description "Pack the compiled X.Y.N assemblies as package version X.Y.N-preview; never builds."
+Target.create "preview-package" (fun _ ->
+    let packageVersion = Pipeline.currentPreviewVersion ()
+    Pipeline.packLibrary [ $"-p:PackageVersion={packageVersion}" ] (Pipeline.artifactDirectory ())
 )
 
-Target.description "Compile/check and isolate first-party DLLs; pause for OneBranch signing."
-Target.create "official-compile" (fun _ ->
-    Pipeline.prepareBinarySigning (Pipeline.artifactDirectory ())
+Target.description "Stage the preview package, tested binaries, hash and this entrypoint; verify exact versions."
+Target.create "preview-stage" (fun _ ->
+    let artifact = Pipeline.artifactDirectory ()
+    Pipeline.stageArtifact (Pipeline.currentPreviewVersion ()) artifact
+    Pipeline.verifyPreviewArtifact (Pipeline.currentReleaseVersion ()) artifact |> ignore
 )
 
-Target.description "Resume after DLL signing: verify/copy signed DLLs and pack without build or restore."
-Target.create "official-pack" (fun _ -> Pipeline.packSignedBinaries (Pipeline.artifactDirectory ()))
-
-Target.description "Resume after NuGet signing: verify signatures, then hash/stage; never build or pack."
-Target.create "official-stage" (fun _ -> Pipeline.stageSignedArtifact (Pipeline.artifactDirectory ()))
+Target.description "Trusted avs-oss preview build graph: build, check and package X.Y.N-preview; no credentials."
+Target.create "preview" ignore
 
 Target.description "Require trusted master and ancestry on master before Azure login."
 Target.create "check-trust" (fun _ -> Pipeline.assertTrusted ())
 
-Target.description "Validate signed package, hash, identity and matching signed test binaries."
-Target.create "integration-artifact" (fun _ ->
-    Pipeline.verifySignedArtifact (Pipeline.artifactDirectory ()) |> ignore
+Target.description "Verify the unsigned preview drop, then test it against existing Service Bus (Azure login)."
+Target.create "preview-integration" (fun _ ->
+    // FAKE supports --single-target; the privileged boundary must still fail closed.
+    Pipeline.assertTrusted ()
+    Pipeline.testPreview (Pipeline.currentReleaseVersion ()) (Pipeline.artifactDirectory ())
 )
 
-Target.description "Test the immutable drop against existing Service Bus; requires trusted Azure login."
-Target.create "integration" (fun _ -> Pipeline.testArtifact (Pipeline.artifactDirectory ()))
+Target.description "Push the tested preview drop to PREVIEW_FEED through a temporary credential config."
+Target.create "preview-publish" (fun _ ->
+    Pipeline.assertTrusted ()
+    Pipeline.publishPreview (Pipeline.currentReleaseVersion ()) (Pipeline.artifactDirectory ())
+)
 
-Target.description "Require manual protected master, explicit opt-in and successful integration."
+Target.description "Verify one avs-oss preview run, fetch its tested package and isolate the DLL for signing."
+Target.create "promote-fetch" (fun _ -> Pipeline.promoteFetch (Pipeline.artifactDirectory ()))
+
+Target.description "Resume after DLL signing: verify it and repack the preview as X.Y.N; never builds."
+Target.create "promote-pack" (fun _ -> Pipeline.packPromotion (Pipeline.artifactDirectory ()))
+
+Target.description "Resume after NuGet signing: verify signatures against the preview, then seal the artifact."
+Target.create "promote-stage" (fun _ -> Pipeline.stagePromotion (Pipeline.artifactDirectory ()))
+
+Target.description "Require a manual protected master run with explicit release opt-in."
 Target.create "publish-check" (fun _ -> Pipeline.assertRelease ())
 
-Target.description "Verify tested signatures/hash without checkout, restore, clean, build or pack."
-Target.create "publish-artifact" (fun _ ->
-    Pipeline.verifySignedArtifact (Pipeline.artifactDirectory ()) |> ignore
-)
-
-Target.description "Validate the tested package for the governed OneBranch push task; never pushes."
+Target.description "Validate the promoted, signed package for the governed OneBranch push task; never pushes."
 Target.create "publish" (fun _ -> Pipeline.preparePublication (Pipeline.artifactDirectory ()))
 
 Target.description "Release preparation alias for the artifact-only publish graph (never builds or pushes)."
@@ -664,20 +1145,22 @@ Target.create "graph" (fun parameters ->
   ==> "ci-stage"
   ==> "ci"
 
-// Soft ordering keeps the signing preflight out of the unsigned PR closure.
-"signing-preflight" ?=> "ci-preflight" |> ignore
-"signing-preflight" ?=> "check" |> ignore
-"official-compile" <== [ "signing-preflight"; "ci-build" ]
-// OneBranch signing tasks separate these entrypoints; resume closures intentionally stand alone.
+// Preview shares the build but never ci-package/ci-stage. Soft ordering fails a suffixed
+// heading before the slow check/build without adding preview-preflight to the PR closure.
+"preview-preflight" ?=> "ci-preflight" |> ignore
+"preview-preflight" ?=> "check" |> ignore
+"preview-package" <== [ "preview-preflight"; "ci-build" ]
 
-"check-trust"
-  ==> "integration-artifact"
-  ==> "integration"
+"preview-package"
+  ==> "preview-stage"
+  ==> "preview"
 
-// Integration and approvals are enforced by the official YAML across jobs.
-// Never attach build/pack/clean or live integration to the publication graph.
+"check-trust" ==> "preview-integration"
+"check-trust" ==> "preview-publish"
+
+// Promotion steps are separated by OneBranch signing tasks; each closure stands alone.
+// Never attach build/pack/clean or live integration to the promotion or publication graphs.
 "publish-check"
-  ==> "publish-artifact"
   ==> "publish"
   ==> "release"
 
