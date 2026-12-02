@@ -253,9 +253,13 @@ the `NuGet.config` copied into the drop.
 3. **NuGet connection.** Create the external NuGet
    [service connection][nuget-connection] `DatatypeChannels-ASB-NuGetOrg` to
    `https://api.nuget.org/v3/index.json` with a
-   [scoped API key][nuget-scoped-keys] limited to this package, push of new
-   versions only, and an expiry. Authorize it for this pipeline only, with
-   approval and branch-control checks.
+   [scoped API key][nuget-scoped-keys] owned by the `azure-fsharp-libs`
+   organization, limited to this package and push of new versions only.
+   nuget.org caps new keys at 30 days and its Trusted Publishing does not
+   support Azure Pipelines, so create the key just before each release and
+   update the connection with it. Normal master builds do not need the
+   connection; only `publishPackage: true` runs reference it. Authorize it for
+   this pipeline only.
 4. **Production release approval.** Create the ADO environment
    `DatatypeChannels-ASB-Release` in msazure/One with an approval check. OneBranch
    applies environment approvals only because the release stage sets
