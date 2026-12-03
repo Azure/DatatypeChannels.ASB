@@ -64,12 +64,11 @@ module TempTopic =
     let create fqNamespace (credential: Azure.Core.TokenCredential) (Log info) =
         let client = ServiceBusAdministrationClient(fqNamespace, credential)
         let options = CreateTopicOptions(Guid.NewGuid().ToString(), AutoDeleteOnIdle = TimeSpan.FromMinutes 5.)
-        let t = task {
-            let! _ = client.CreateTopicAsync options
-            info("Created temp topic: {topic}", [|options.Name|])
-            return Topic options.Name
-        }
-        t.Result
+        // Runs during module static initialization: logging inside a task continuation
+        // would deadlock on the initializer held by this (blocked) thread, so wait first.
+        client.CreateTopicAsync(options).Result |> ignore
+        info("Created temp topic: {topic}", [|options.Name|])
+        Topic options.Name
 
 module Binding =
     let onTest (TestId testId) name (Topic topic) =
