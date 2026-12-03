@@ -1,0 +1,29 @@
+# PR-only build stage. The official signed build runs in OneBranch (.pipelines/OneBranch.Official.yml).
+stages:
+- stage: Build
+  displayName: Build and package
+  jobs:
+  - job: Build
+    workspace:
+      clean: all
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        targetPath: $(Build.ArtifactStagingDirectory)/drop
+        artifactName: drop
+    steps:
+    - checkout: self
+      clean: true
+      persistCredentials: false
+    # WARNING: Runtime SDK download, approved by the repository owner. The 1ES image
+    # has no .NET SDK; global.json pins the version and roll-forward policy.
+    - task: UseDotNet@2
+      displayName: Install the .NET SDK pinned by global.json
+      inputs:
+        packageType: sdk
+        useGlobalJson: true
+    - script: dotnet fsi build.fsx -t ci
+      displayName: Run unsigned PR build, check and package graph
+      env:
+        ARTIFACT_DIRECTORY: $(Build.ArtifactStagingDirectory)/drop
+        CHECK_DIRECTORY: $(Agent.TempDirectory)/pipeline-contracts

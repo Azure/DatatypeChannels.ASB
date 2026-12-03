@@ -1,6 +1,6 @@
 # Azure Service Bus Datatype Channels
 
-[![Build](https://github.com/Azure/DatatypeChannels.ASB/actions/workflows/azure.datatypechannels.asb.yml/badge.svg)](https://github.com/Azure/DatatypeChannels.ASB/actions/workflows/azure.datatypechannels.asb.yml)
+[Build and release with Azure Pipelines](docs/azure-pipelines.md)
 [![NuGet](https://img.shields.io/nuget/v/DatatypeChannels.ASB.svg?style=flat)](https://www.nuget.org/packages/DatatypeChannels.ASB/)
 
 
@@ -17,12 +17,36 @@ Small, F#-friendly abstraction layer over Azure Service Bus .NET clients, featur
 
 ## Building
 Pre-requisites:
-- .NET SDK 10.0
-- Azure CLI
+- .NET SDK matching `global.json` (10.0.403 with latest patch in that feature band)
+- Access to the shared `avs-oss/Public/OSS-FSharp-Consumption` feed in
+  `NuGet.config`. Saved packages restore anonymously. A new dependency version
+  must first be saved to the feed by a maintainer with Feed and Upstream Reader
+  (Collaborator) on it; CI cannot save packages. See the
+  [dependency feed notes](docs/azure-pipelines.md#dependency-feed).
+- Azure CLI only for explicitly requested local provisioning/integration
 
-When building for the first time:
+Build without Azure access:
 ```
-dotnet tool restore
+dotnet fsi build.fsx -t build
+```
+
+`build.fsx` is the single entrypoint for local and pipeline orchestration, using
+FAKE targets with separate dependency graphs. Discover the entire surface without
+application credentials, local settings or target execution (the dependency
+cache/feed prerequisite still applies):
+```
+dotnet fsi build.fsx -- --help
+dotnet fsi build.fsx --list
+dotnet fsi build.fsx -t graph ci preview preview-integration preview-publish promote-fetch promote-pack promote-stage publish test
+```
+
+The test suite is an integration suite. It creates Service Bus messaging entities
+and requires an authenticated identity with access to a test namespace. It is
+not an offline unit-test suite.
+
+For local integration testing only, the following explicit initialization
+**provisions Azure resources**. Do not run it for an offline build or in CI:
+```
 dotnet fsi build.fsx -t init <YOUR_LOCATION> <YOUR_RG> <YOUR_NAMESPACE>
 ```
 Where 
@@ -33,6 +57,35 @@ Where
 ```
 dotnet fsi build.fsx
 ```
+
+CI and release use three Azure Pipelines:
+
+- **PR validation** (`.pipelines/azure-pipelines-pr.yml`, 1ES Unofficial, `avs-oss/Public`)
+  builds on the Azure Linux 3 ARM64 pool and runs unsigned `build.fsx -t ci`
+  with no credentials.
+- **Preview** (`.pipelines/azure-pipelines-preview.yml`, 1ES Official, `avs-oss/Public`)
+  runs on master pushes. It builds `X.Y.N-preview` with `build.fsx -t preview`,
+  tests it against an existing Service Bus namespace with `preview-integration`,
+  then pushes the tested preview to the preview feed with `preview-publish`.
+- **Official promotion** (`.pipelines/OneBranch.Official.yml`, OneBranch, `msazure/One`)
+  runs manually for one chosen preview run. It fetches that run's drop
+  (`promote-fetch`), signs the first-party DLL, repacks it as `X.Y.N` without
+  rebuilding (`promote-pack`), signs the package and seals the artifact
+  (`promote-stage`). It does not rebuild or retest: only signatures and the
+  version change. Third-party dependencies are not re-signed.
+
+All three install the `global.json`-pinned SDK with `UseDotNet@2` (an approved
+runtime download). None of them authenticates to the dependency feed.
+Release is an explicitly opted-in manual promotion run (`publishPackage: true`),
+not a Git tag trigger. The `publish` target validates the signed, promoted
+artifact without building or packing; `DotNetCoreCLI@2` then pushes it to
+nuget.org through an external NuGet service connection after release approval.
+The preview and promotion pipelines have not run yet, and administrator setup is
+still required; this is not evidence of production readiness.
+No pipeline runs local `init`; `initCI` remains retired and fails closed.
+The default local target is still `test`, which contacts Azure. See the
+[pipeline setup and cutover guide](docs/azure-pipelines.md) for administrator
+prerequisites and release authorization.
 
 
 ## Contributing

@@ -1,0 +1,142 @@
+# Trusted preview build (avs-oss, 1ES Official): build, integration-test and publish X.Y.N-preview
+# to the preview feed. Official promotion (msazure, OneBranch.Official.yml) signs and releases a
+# chosen run of this pipeline. Setup: docs/azure-pipelines.md.
+trigger:
+  batch: true
+  branches:
+    include:
+    - master
+
+pr: none
+
+variables:
+  PACKAGE_PATCH_OFFSET: '0'
+  # The only place the preview feed is named. Only this definition's connection may push to it.
+  PREVIEW_FEED: https://pkgs.dev.azure.com/avs-oss/Public/_packaging/Unofficial-AVS-Automation-AdminTools/nuget/v3/index.json
+
+resources:
+  repositories:
+  - repository: 1esPipelines
+    type: git
+    name: 1ESPipelineTemplates/1ESPipelineTemplates
+    ref: refs/tags/release
+
+extends:
+  template: v1/1ES.Official.PipelineTemplate.yml@1esPipelines
+  parameters:
+    pool:
+      name: avs-management-1es-arm64-pool-westus2
+      image: avs-management-azure-linux-3-arm64-1es-image-westus2
+      os: linux
+      hostArchitecture: Arm64
+    sdl:
+      sourceAnalysisPool:
+        name: avs-management-1es-hosted-pool
+        image: avs-management-windows-2025-1es-image
+        os: windows
+    stages:
+    - stage: build
+      displayName: Build and package preview
+      condition: >-
+        and(succeeded(),
+            eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+            in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+      jobs:
+      - job: build
+        workspace:
+          clean: all
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            targetPath: $(Build.ArtifactStagingDirectory)/drop
+            artifactName: drop
+        steps:
+        - checkout: self
+          clean: true
+          persistCredentials: false
+        # WARNING: Runtime SDK download, approved by the repository owner; pinned by global.json.
+        - task: UseDotNet@2
+          displayName: Install the .NET SDK pinned by global.json
+          inputs:
+            packageType: sdk
+            useGlobalJson: true
+        - script: dotnet fsi build.fsx -t preview
+          displayName: Build, check and package the preview
+          env:
+            ARTIFACT_DIRECTORY: $(Build.ArtifactStagingDirectory)/drop
+            CHECK_DIRECTORY: $(Agent.TempDirectory)/pipeline-contracts
+
+    - stage: integration
+      displayName: Integration and preview publication
+      dependsOn: build
+      lockBehavior: sequential
+      condition: >-
+        and(succeeded(),
+            eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+            in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI', 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+      jobs:
+      - job: integration
+        templateContext:
+          inputs:
+          - input: pipelineArtifact
+            artifactName: drop
+            targetPath: $(Pipeline.Workspace)/drop
+        steps:
+        - checkout: self
+          clean: true
+          fetchDepth: 0
+          persistCredentials: false
+        # WARNING: Runtime SDK download, approved by the repository owner; pinned by global.json.
+        - task: UseDotNet@2
+          displayName: Install the .NET SDK pinned by global.json
+          inputs:
+            packageType: sdk
+            useGlobalJson: true
+        # WARNING: Runtime package install from the Azure Linux Microsoft repository, approved by the
+        # repository owner (same as AVS.Management). The ARM64 image has no Azure CLI.
+        - script: sudo dnf install -y azure-cli
+          displayName: Install Azure CLI from the Azure Linux repository
+        - script: dotnet fsi build.fsx -t check-trust
+          displayName: Require code already on master before Azure login
+        - task: AzureCLI@2
+          displayName: Test the preview drop against the existing Service Bus namespace
+          inputs:
+            azureSubscription: Scripting Metadata
+            scriptType: bash
+            scriptLocation: inlineScript
+            addSpnToEnvironment: false
+            useGlobalConfig: false
+            visibleAzLogin: false
+            inlineScript: dotnet fsi build.fsx -t preview-integration
+          env:
+            ARTIFACT_DIRECTORY: $(Pipeline.Workspace)/drop
+            # Not a secret: the namespace accepts Entra ID only (local/SAS auth is disabled).
+            SERVICE_BUS_NAMESPACE: datatype-channels-ci.servicebus.windows.net
+        - task: PublishTestResults@2
+          condition: succeededOrFailed()
+          inputs:
+            testResultsFormat: VSTest
+            testResultsFiles: '$(Pipeline.Workspace)/drop/results/*.trx'
+            failTaskOnFailedTests: true
+            failTaskOnFailureToPublishResults: true
+            failTaskOnMissingResultsFile: true
+        - task: AzureCLI@2
+          displayName: Publish the tested preview to the preview feed
+          inputs:
+            azureSubscription: Scripting Metadata
+            scriptType: bash
+            scriptLocation: inlineScript
+            addSpnToEnvironment: false
+            useGlobalConfig: false
+            visibleAzLogin: false
+            inlineScript: |
+              set -eu
+              PREVIEW_FEED_TOKEN="$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv)"
+              echo "##vso[task.setsecret]$PREVIEW_FEED_TOKEN"
+              export PREVIEW_FEED_TOKEN
+              dotnet fsi build.fsx -t preview-publish
+          env:
+            ARTIFACT_DIRECTORY: $(Pipeline.Workspace)/drop
+            PREVIEW_FEED: $(PREVIEW_FEED)

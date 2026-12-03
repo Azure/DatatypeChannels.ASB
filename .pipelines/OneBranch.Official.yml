@@ -1,0 +1,145 @@
+# Official promotion (msazure/One, OneBranch): take one tested avs-oss preview run, strip -preview,
+# sign the DLL and package, and release to nuget.org behind an approval. Never builds or retests.
+# The preview is produced by azure-pipelines-preview.yml in avs-oss. Setup: docs/azure-pipelines.md.
+parameters:
+- name: previewRunId
+  displayName: avs-oss DatatypeChannels.ASB-Preview run ID to promote
+  type: number
+- name: publishPackage
+  displayName: Release the promoted package to nuget.org
+  type: boolean
+  default: false
+
+trigger: none
+
+pr: none
+
+variables:
+  WindowsContainerImage: onebranch.azurecr.io/windows/ltsc2022/vse2022:latest
+
+resources:
+  repositories:
+  - repository: templates
+    type: git
+    name: OneBranch.Pipelines/GovernedTemplates
+    ref: refs/heads/main
+
+extends:
+  template: v2/OneBranch.Official.CrossPlat.yml@templates
+  parameters:
+    release:
+      category: NonAzure
+    stages:
+    - stage: build
+      displayName: Promote, sign and package
+      condition: >-
+        and(succeeded(),
+            eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+            eq(variables['Build.Reason'], 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+      jobs:
+      - job: build
+        pool:
+          type: windows
+        variables:
+          # Signing inputs go to the sibling out\drop.signing, outside the uploaded artifact.
+          ob_outputDirectory: $(Build.SourcesDirectory)\out\drop
+        steps:
+        # WARNING: Runtime SDK download, approved by the repository owner; pinned by global.json.
+        - task: UseDotNet@2
+          displayName: Install the .NET SDK pinned by global.json
+          inputs:
+            packageType: sdk
+            useGlobalJson: true
+        - task: AzureCLI@2
+          displayName: Verify the preview run and fetch its tested package
+          inputs:
+            azureSubscription: ADO-AVS-OSS-Access
+            scriptType: ps
+            scriptLocation: inlineScript
+            addSpnToEnvironment: false
+            useGlobalConfig: false
+            visibleAzLogin: false
+            inlineScript: |
+              $env:AVS_OSS_TOKEN = az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv
+              Write-Host "##vso[task.setsecret]$env:AVS_OSS_TOKEN"
+              dotnet fsi build.fsx -t promote-fetch
+              exit $LASTEXITCODE
+          env:
+            ARTIFACT_DIRECTORY: $(ob_outputDirectory)
+            PREVIEW_RUN_ID: ${{ parameters.previewRunId }}
+        - task: onebranch.pipeline.signing@1
+          displayName: Sign the first-party DLL for external distribution
+          inputs:
+            command: sign
+            signing_profile: external_distribution
+            files_to_sign: '*.dll'
+            search_root: $(Build.SourcesDirectory)\out\drop.signing
+        - powershell: |
+            dotnet fsi build.fsx -t promote-pack
+            exit $LASTEXITCODE
+          displayName: Verify the signed DLL and repack without the preview suffix
+          env:
+            ARTIFACT_DIRECTORY: $(ob_outputDirectory)
+        - task: onebranch.pipeline.signing@1
+          displayName: Sign the NuGet package
+          inputs:
+            command: sign
+            cp_code: CP-401405
+            files_to_sign: '*.nupkg'
+            search_root: $(Build.SourcesDirectory)\out\drop\nuget
+        - powershell: |
+            dotnet fsi build.fsx -t promote-stage
+            exit $LASTEXITCODE
+          displayName: Verify final signatures and stage the immutable artifact
+          env:
+            ARTIFACT_DIRECTORY: $(ob_outputDirectory)
+
+    - ${{ if eq(parameters.publishPackage, true) }}:
+      - stage: release
+        displayName: Release to nuget.org
+        dependsOn: build
+        condition: >-
+          and(succeeded(),
+              eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+              eq(variables['Build.Reason'], 'Manual'),
+              eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+        variables:
+          ob_release_environment: Production
+          # OneBranch applies the environment's approvals and checks only to deployment jobs.
+          ob_release_usedeploymentjob: true
+          ob_deploymentjob_environment: DatatypeChannels-ASB-Release
+        jobs:
+        - job: publish
+          pool:
+            type: release
+            os: windows
+          templateContext:
+            inputs:
+            - input: pipelineArtifact
+              artifactName: drop_build_build
+              path: $(Pipeline.Workspace)\drop
+          steps:
+          # WARNING: Runtime SDK download, approved by the repository owner;
+          # pinned by the drop's global.json.
+          - task: UseDotNet@2
+            displayName: Install the .NET SDK pinned by the drop's global.json
+            inputs:
+              packageType: sdk
+              useGlobalJson: true
+              workingDirectory: $(Pipeline.Workspace)\drop
+          - powershell: |
+              dotnet fsi build.fsx -t publish
+              exit $LASTEXITCODE
+            workingDirectory: $(Pipeline.Workspace)\drop
+            displayName: Validate the promoted, signed package for publication
+            env:
+              ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop
+              RELEASE_REQUESTED: 'true'
+          - task: DotNetCoreCLI@2
+            displayName: Publish the validated package to nuget.org
+            inputs:
+              command: push
+              packagesToPush: $(Pipeline.Workspace)\drop\nuget\*.nupkg
+              nuGetFeedType: external
+              publishFeedCredentials: DatatypeChannels-ASB-NuGetOrg
