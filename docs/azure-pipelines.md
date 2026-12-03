@@ -105,6 +105,10 @@ validation, set directly in the YAML.
      then tests it against `datatype-channels-ci.servicebus.windows.net`. The
      namespace FQDN is set in the step environment in the YAML, not as a pipeline
      variable. It is not a secret, because the namespace accepts Entra ID only.
+     The step sets `AZURE_TOKEN_CREDENTIALS: AzureCliCredential` so the tests'
+     `DefaultAzureCredential` uses only that CLI login. Without it, the 1ES
+     agent's own managed identity (another tenant) is tried first and Service Bus
+     rejects its token with `401 InvalidIssuer`.
    - `PublishTestResults@2`. Missing results, zero tests, failed tests or skipped
      tests fail the stage.
    - `AzureCLI@2` with `Scripting Metadata` runs `build.fsx -t preview-publish`.

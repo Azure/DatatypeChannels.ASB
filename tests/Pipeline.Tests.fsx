@@ -1117,7 +1117,7 @@ check "preview source analysis stays on Windows"
 for name, stage in [ "build", previewBuildStage; "integration", previewIntegrationStage ] do
     check $"preview {name} stage requires trusted repository, reason and master" (hasCondition trustedConditions stage)
 check "Scripting Metadata appears only in the preview integration job"
-    (occurrences "Scripting Metadata" previewIntegrationJob = 2
+    (occurrences "azureSubscription: Scripting Metadata" previewIntegrationJob = 2
      && occurrences "Scripting Metadata" combinedYaml = occurrences "Scripting Metadata" previewIntegrationJob)
 let feedVariable =
     "PREVIEW_FEED: https://pkgs.dev.azure.com/avs-oss/Public/_packaging/OSS-FSharp-Preview/nuget/v3/index.json"
@@ -1157,9 +1157,11 @@ check "Azure CLI install carries the owner approval warning and runs only in int
     (cliApproved && occurrences "dnf install" combinedYaml = 1
      && inOrder [ "sudo dnf install -y azure-cli"; "- task: AzureCLI@2" ] previewIntegrationJob)
 let integrationLogin = azureLogins |> Array.tryFind (fun step -> step.Contains("-t preview-integration")) |> Option.defaultValue ""
-check "preview integration tests the drop against the Entra-only namespace"
+// DefaultAzureCredential would try the 1ES agent's managed identity (another tenant) before the CLI login.
+check "preview integration tests the drop against the Entra-only namespace with the CLI-only credential"
     (integrationLogin |> hasLines [ "ARTIFACT_DIRECTORY: $(Pipeline.Workspace)/drop"
-                                    "SERVICE_BUS_NAMESPACE: datatype-channels-ci.servicebus.windows.net" ]
+                                    "SERVICE_BUS_NAMESPACE: datatype-channels-ci.servicebus.windows.net"
+                                    "AZURE_TOKEN_CREDENTIALS: AzureCliCredential" ]
      && namespaceFqdn "datatype-channels-ci.servicebus.windows.net" <> "")
 let testResults = single "- task: PublishTestResults@2" previewIntegrationJob
 check "preview publishes strict TRX results from the drop"

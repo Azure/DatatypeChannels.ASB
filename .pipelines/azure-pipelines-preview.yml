@@ -114,6 +114,8 @@ extends:
             ARTIFACT_DIRECTORY: $(Pipeline.Workspace)/drop
             # Not a secret: the namespace accepts Entra ID only (local/SAS auth is disabled).
             SERVICE_BUS_NAMESPACE: datatype-channels-ci.servicebus.windows.net
+            # 1ES agents have their own managed identity; use only the Scripting Metadata CLI login.
+            AZURE_TOKEN_CREDENTIALS: AzureCliCredential
         - task: PublishTestResults@2
           condition: succeededOrFailed()
           inputs:
