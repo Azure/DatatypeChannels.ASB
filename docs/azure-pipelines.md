@@ -66,16 +66,21 @@ Pools are nonsecret definition variables, with queue-time overrides disabled:
 
 The build runs on **Azure Linux 3 ARM64**, because the shared Ubuntu build
 compute is being retired and open-source builds must use the Azure Linux pool.
-Source analysis stays on Windows. The definition uses the `Public` GitHub App
-connection. These pools are shared with other AVS projects and rely on 1ES
+Source analysis stays on Windows. The definition uses the GitHub OAuth
+connection `DatatypeChannels-ASB-GitHub`, authorized only for the PR and preview
+definitions. These pools are shared with other AVS projects and rely on 1ES
 ephemeral agents for isolation. An image is an identifier available **in that
 pool**, not an arbitrary `vmImage` label. ADO pools are organization-scoped, so
 `avs-oss` pools cannot serve a definition in `msazure/One`.
 
-**Known issue:** GitHub PR events do not reach `avs-oss` automatically yet. The
-Azure Pipelines GitHub App is not mapped to `avs-oss` for this repository, and
-fixing that needs an owner of the Azure GitHub organization. Until then,
-maintainers queue definition 10 manually on the PR branch.
+**GitHub connection:** the Azure Pipelines GitHub App is not mapped to `avs-oss`
+for this repository, so app events never reach it. Both `avs-oss` definitions
+therefore use an OAuth connection. Saving a definition with it (needs repository
+admin) creates the `push`, `pull_request` and `issue_comment` webhooks that
+trigger runs. GitHub shows commit statuses rather than Checks, and triggers stop
+if the authorizing account loses access. If the app is ever mapped to `avs-oss`,
+switch both definitions back to the app connection `Public` and delete the
+webhooks.
 
 ## Preview (`avs-oss/Public`, `DatatypeChannels.ASB-Preview`)
 
@@ -300,7 +305,8 @@ the `NuGet.config` copied into the drop.
 
 1. Create a definition named exactly `DatatypeChannels.ASB-Preview` for GitHub
    `Azure/DatatypeChannels.ASB` with YAML `/.pipelines/azure-pipelines-preview.yml`,
-   using the GitHub App connection `Public`. The name matters: `promote-fetch`
+   using the OAuth connection `DatatypeChannels-ASB-GitHub` (see PR validation).
+   The name matters: `promote-fetch`
    rejects runs from any other definition.
 2. Authorize the ARM64 pool, the Windows source analysis pool and the
    `Scripting Metadata` connection for **this definition only**. Never authorize
@@ -385,8 +391,8 @@ publish to nuget.org.
 
 ## Cutover and cleanup
 
-- Map the Azure Pipelines GitHub App to `avs-oss/Public` for this repository.
-- Set the default branch of definition 10 to `master`.
+- Optional: if the Azure Pipelines GitHub App is mapped to `avs-oss/Public` for
+  this repository, move both definitions back to the app connection.
 - Remove GitHub Actions from the CodeQL default setup (needs repository admin).
 - Delete the old GitHub secrets `CLIENT_ID`, `TENANT_ID`, `SUBSCRIPTION_ID` and
   `NUGET_REPO_KEY`, and the GitHub environments `build` and `release`.
