@@ -12,7 +12,7 @@ pr: none
 variables:
   PACKAGE_PATCH_OFFSET: '0'
   # The only place the preview feed is named. Only this definition's connection may push to it.
-  PREVIEW_FEED: https://pkgs.dev.azure.com/avs-oss/Public/_packaging/Unofficial-AVS-Automation-AdminTools/nuget/v3/index.json
+  PREVIEW_FEED: https://pkgs.dev.azure.com/avs-oss/Public/_packaging/OSS-FSharp-Preview/nuget/v3/index.json
 
 resources:
   repositories:

@@ -601,7 +601,7 @@ try
             (fun () -> assertPromoted previewFile final signedHash promotion)
 
     // preview-publish credentials: a private temp NuGet.config that is always removed.
-    let feed = "https://pkgs.dev.azure.com/avs-oss/Public/_packaging/Unofficial-AVS-Automation-AdminTools/nuget/v3/index.json"
+    let feed = "https://pkgs.dev.azure.com/avs-oss/Public/_packaging/OSS-FSharp-Preview/nuget/v3/index.json"
     check "preview feed accepted" (previewFeed feed = feed)
     for value in [ feed.Replace("https:", "http:"); feed.Replace("/avs-oss/", "/other-org/")
                    feed.Replace("pkgs.dev.azure.com", "pkgs.dev.azure.com.example.com"); feed.Replace("/v3/", "/v2/")
@@ -1120,7 +1120,7 @@ check "Scripting Metadata appears only in the preview integration job"
     (occurrences "Scripting Metadata" previewIntegrationJob = 2
      && occurrences "Scripting Metadata" combinedYaml = occurrences "Scripting Metadata" previewIntegrationJob)
 let feedVariable =
-    "PREVIEW_FEED: https://pkgs.dev.azure.com/avs-oss/Public/_packaging/Unofficial-AVS-Automation-AdminTools/nuget/v3/index.json"
+    "PREVIEW_FEED: https://pkgs.dev.azure.com/avs-oss/Public/_packaging/OSS-FSharp-Preview/nuget/v3/index.json"
 check "preview feed URL is defined once, as the PREVIEW_FEED variable"
     (occurrences "pkgs.dev.azure.com" combinedYaml = 1
      && single "variables:" previewYaml |> hasLines [ "PACKAGE_PATCH_OFFSET: '0'"; feedVariable ])
