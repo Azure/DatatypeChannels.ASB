@@ -106,11 +106,13 @@ validation, set directly in the YAML.
      It pushes the tested preview to the feed in the YAML variable
      `PREVIEW_FEED`.
 
-`PREVIEW_FEED` is currently
-`https://pkgs.dev.azure.com/avs-oss/Public/_packaging/Unofficial-AVS-Automation-AdminTools/nuget/v3/index.json`.
-The feed choice is pending maintainer confirmation. Changing it means changing
-only this one variable. `preview-publish` accepts only an `avs-oss` Azure
-Artifacts NuGet v3 URL.
+`PREVIEW_FEED` is the `avs-oss/Public` feed `OSS-FSharp-Preview`
+(`https://pkgs.dev.azure.com/avs-oss/Public/_packaging/OSS-FSharp-Preview/nuget/v3/index.json`),
+which holds preview builds of AVS open-source F# libraries. It has no upstream
+sources. Only the `ADO-AVS-OSS-Access` (`Scripting Metadata`) identity can push;
+org users can read, and the public project allows anonymous read. Changing the
+feed means changing only this one variable. `preview-publish` accepts only an
+`avs-oss` Azure Artifacts NuGet v3 URL.
 
 The push uses a short-lived Entra token for the `Scripting Metadata` identity.
 The token goes into a temporary `NuGet.config` that is deleted after the push.
@@ -303,8 +305,8 @@ the `NuGet.config` copied into the drop.
 2. Authorize the ARM64 pool, the Windows source analysis pool and the
    `Scripting Metadata` connection for **this definition only**. Never authorize
    them for the PR definition.
-3. Make sure the `Scripting Metadata` identity can push to the chosen preview
-   feed.
+3. The `Scripting Metadata` identity (`ADO-AVS-OSS-Access`) is a Contributor on
+   `OSS-FSharp-Preview` (in place).
 4. Do **not** grant the project build service write access to the feed. PR jobs
    share that identity.
 5. Restrict who can queue and edit the definition. Do not make
