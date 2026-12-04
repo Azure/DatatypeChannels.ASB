@@ -62,9 +62,9 @@ module TempTopic =
         task {
             let client = ServiceBusAdministrationClient(fqNamespace, credential)
             let options = CreateTopicOptions(Guid.NewGuid().ToString(), AutoDeleteOnIdle = TimeSpan.FromMinutes 5.)
-            let! _ = client.CreateTopicAsync options
-            info("Created temp topic: {topic}", [|options.Name|])
-            return Topic options.Name
+            let! created = client.CreateTopicAsync options
+            info("Created temp topic: {topic}", [|created.Value.Name|])
+            return Topic created.Value.Name
         }
 
 module Binding =
