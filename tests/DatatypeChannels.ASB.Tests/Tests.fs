@@ -54,21 +54,18 @@ module Settings =
         settings
 
 
-let it name (mkTest: TestId -> _) =
-    (fun () -> TestId name |> mkTest) |> testCase name
-
-let itt name (mkTask: TestId -> Task<_>) =
-    (fun () -> mkTask(TestId name).Result) |> testCase name
+let itt name (mkTask: TestId -> Task<unit>) =
+    (fun () -> mkTask (TestId name)) |> testCaseTask name
 
 module TempTopic =
     let create fqNamespace (credential: Azure.Core.TokenCredential) (Log info) =
-        let client = ServiceBusAdministrationClient(fqNamespace, credential)
-        let options = CreateTopicOptions(Guid.NewGuid().ToString(), AutoDeleteOnIdle = TimeSpan.FromMinutes 5.)
-        // Runs during module static initialization: logging inside a task continuation
-        // would deadlock on the initializer held by this (blocked) thread, so wait first.
-        client.CreateTopicAsync(options).Result |> ignore
-        info("Created temp topic: {topic}", [|options.Name|])
-        Topic options.Name
+        task {
+            let client = ServiceBusAdministrationClient(fqNamespace, credential)
+            let options = CreateTopicOptions(Guid.NewGuid().ToString(), AutoDeleteOnIdle = TimeSpan.FromMinutes 5.)
+            let! _ = client.CreateTopicAsync options
+            info("Created temp topic: {topic}", [|options.Name|])
+            return Topic options.Name
+        }
 
 module Binding =
     let onTest (TestId testId) name (Topic topic) =
@@ -77,32 +74,39 @@ module Binding =
 
 [<Tests>]
 let tests =
-    let topic = TempTopic.create Settings.settings.ServiceBus
-                                 (Azure.Identity.DefaultAzureCredential false)
-                                 Logging.info
-    use channels = Channels.fromFqdn Settings.settings.ServiceBus
+    // Built during module static initialization: must not block, so the shared topic
+    // is created once, on first use, and awaited by each test.
+    let topic =
+        lazy (TempTopic.create Settings.settings.ServiceBus
+                               (Azure.Identity.DefaultAzureCredential false)
+                               Logging.info)
+    // Not `use`: tests run after this list is built. Clients are created lazily on first use.
+    let channels = Channels.fromFqdn Settings.settings.ServiceBus
                                      (Azure.Identity.DefaultAzureCredential false)
                                      Logging.info
     testList "integration" [
         itt "Creates src bindings" <| fun testId ->
             task {
+                let! topic = topic.Value
                 let src = [Binding.onTest (TestId "zzz") "creates-sub" topic] |> Temporary
                 use! consumer = channels.GetConsumer PlainText.ofReceived src
                 ()
             }
 
         itt "Creates subscription bindings" <| fun testId ->
-            let src = Binding.onTest (TestId "zzz") "creates-sub" topic |> Subscription
             task {
+                let! topic = topic.Value
+                let src = Binding.onTest (TestId "zzz") "creates-sub" topic |> Subscription
                 use! consumer = channels.GetConsumer PlainText.ofReceived src
                 ()
             }
 
         itt "Updates bindings" <| fun testId ->
-            let src =
-                (CreateQueueOptions("test-src"),
-                 [Binding.onTest testId "updates-sub" topic]) |> Persistent
             task {
+                let! topic = topic.Value
+                let src =
+                    (CreateQueueOptions("test-src"),
+                     [Binding.onTest testId "updates-sub" topic]) |> Persistent
                 use! consumer = channels.GetConsumer PlainText.ofReceived src
                 let src =
                     (CreateQueueOptions("test-src", AutoDeleteOnIdle = TimeSpan.FromMinutes 5.),
@@ -113,6 +117,7 @@ let tests =
 
         itt "Roundtrips" <| fun testId ->
             task {
+                let! topic = topic.Value
                 let src = [Binding.onTest testId "roundtrips-sub" topic] |> Temporary
                 let! consumer = channels.GetConsumer PlainText.ofReceived src
                 let publisher = channels.GetPublisher (PlainText.toSend testId) topic 
@@ -129,6 +134,7 @@ let tests =
 
         itt "Reads deadletters" <| fun testId ->
             task {
+                let! topic = topic.Value
                 let src = Binding.onTest testId "dlq-sub" topic |> Subscription
                 let! consumer = channels.GetConsumer PlainText.ofReceived src
                 let dlq = sprintf "%s/Subscriptions/dlq-sub" (Topic.toString topic) |> DeadLetter
@@ -145,6 +151,7 @@ let tests =
 
         itt "PassiveNack does not dead-letter immediately" <| fun testId ->
             task {
+                let! topic = topic.Value
                 // short LockDuration so the broker releases the message quickly after PassiveNack
                 let src =
                     (CreateQueueOptions("passive-nack-queue", LockDuration = TimeSpan.FromSeconds 30., MaxDeliveryCount = 5, AutoDeleteOnIdle = TimeSpan.FromMinutes 5.),
@@ -169,6 +176,7 @@ let tests =
 
         itt "Exceeding the lock duration renews messages" <| fun testId ->
             task {
+                let! topic = topic.Value
                 let src = // 5min is the maximum LockDuration, we'll adjust it and setup the lock renewal
                     (CreateQueueOptions("renews-queue", LockDuration = TimeSpan.FromMinutes 6., MaxDeliveryCount = 1, AutoDeleteOnIdle = TimeSpan.FromMinutes 10.),
                     [Binding.onTest testId "renews-sub" topic]) |> Persistent
@@ -193,6 +201,7 @@ let tests =
 
         itt "Roundtrips lots" <| fun testId ->
             task {
+                let! topic = topic.Value
                 let src = [Binding.onTest testId "roundtrip-lots-sub" topic] |> Temporary
                 let! consumer = channels.GetConsumer PlainText.ofReceived src
                 let publisher = channels.GetPublisher (PlainText.toSend testId) topic
@@ -200,7 +209,7 @@ let tests =
                 let n = 1_000
                 for i in 1..n do
                     do! publisher |> Publisher.publish $"test-payload-{i}"
-                Threading.Thread.Sleep 5_000
+                do! Task.Delay 5_000
                 let xs = ResizeArray()
                 for i in 1..n do
                     let! received = TimeSpan.FromSeconds 1. |> consumer.Get
