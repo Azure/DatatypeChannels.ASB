@@ -1,14 +1,13 @@
 # Official promotion (msazure/One, OneBranch): take one tested avs-oss preview run, strip -preview,
 # sign the DLL and package, and release to nuget.org behind an approval. Never builds or retests.
+# Rejecting the approval leaves a signed, staged package without releasing it (a dry run).
 # The preview is produced by azure-pipelines-preview.yml in avs-oss. Setup: docs/azure-pipelines.md.
 parameters:
 - name: previewRunId
   displayName: avs-oss DatatypeChannels.ASB-Preview run ID to promote
   type: number
-- name: publishPackage
-  displayName: Release the promoted package to nuget.org
-  type: boolean
-  default: false
+  # 0 = not set. A default keeps trigger/run views working; promote-fetch rejects 0.
+  default: 0
 
 trigger: none
 
@@ -95,51 +94,50 @@ extends:
           env:
             ARTIFACT_DIRECTORY: $(ob_outputDirectory)
 
-    - ${{ if eq(parameters.publishPackage, true) }}:
-      - stage: release
-        displayName: Release to nuget.org
-        dependsOn: build
-        condition: >-
-          and(succeeded(),
-              eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
-              eq(variables['Build.Reason'], 'Manual'),
-              eq(variables['Build.SourceBranch'], 'refs/heads/master'))
-        variables:
-          ob_release_environment: Production
-          # OneBranch applies the environment's approvals and checks only to deployment jobs.
-          ob_release_usedeploymentjob: true
-          ob_deploymentjob_environment: DatatypeChannels-ASB-Release
-        jobs:
-        - job: publish
-          pool:
-            type: release
-            os: windows
-          templateContext:
-            inputs:
-            - input: pipelineArtifact
-              artifactName: drop_build_build
-              path: $(Pipeline.Workspace)\drop
-          steps:
-          # WARNING: Runtime SDK download, approved by the repository owner;
-          # pinned by the drop's global.json.
-          - task: UseDotNet@2
-            displayName: Install the .NET SDK pinned by the drop's global.json
-            inputs:
-              packageType: sdk
-              useGlobalJson: true
-              workingDirectory: $(Pipeline.Workspace)\drop
-          - powershell: |
-              dotnet fsi build.fsx -t publish
-              exit $LASTEXITCODE
+    - stage: release
+      displayName: Release to nuget.org
+      dependsOn: build
+      condition: >-
+        and(succeeded(),
+            eq(variables['Build.Repository.Name'], 'Azure/DatatypeChannels.ASB'),
+            eq(variables['Build.Reason'], 'Manual'),
+            eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+      variables:
+        ob_release_environment: Production
+        # OneBranch applies the environment's approvals and checks only to deployment jobs.
+        ob_release_usedeploymentjob: true
+        ob_deploymentjob_environment: DatatypeChannels-ASB-Release
+      jobs:
+      - job: publish
+        pool:
+          type: release
+          os: windows
+        templateContext:
+          inputs:
+          - input: pipelineArtifact
+            artifactName: drop_build_build
+            path: $(Pipeline.Workspace)\drop
+        steps:
+        # WARNING: Runtime SDK download, approved by the repository owner;
+        # pinned by the drop's global.json.
+        - task: UseDotNet@2
+          displayName: Install the .NET SDK pinned by the drop's global.json
+          inputs:
+            packageType: sdk
+            useGlobalJson: true
             workingDirectory: $(Pipeline.Workspace)\drop
-            displayName: Validate the promoted, signed package for publication
-            env:
-              ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop
-              RELEASE_REQUESTED: 'true'
-          - task: DotNetCoreCLI@2
-            displayName: Publish the validated package to nuget.org
-            inputs:
-              command: push
-              packagesToPush: $(Pipeline.Workspace)\drop\nuget\*.nupkg
-              nuGetFeedType: external
-              publishFeedCredentials: DatatypeChannels-ASB-NuGetOrg
+        - powershell: |
+            dotnet fsi build.fsx -t publish
+            exit $LASTEXITCODE
+          workingDirectory: $(Pipeline.Workspace)\drop
+          displayName: Validate the promoted, signed package for publication
+          env:
+            ARTIFACT_DIRECTORY: $(Pipeline.Workspace)\drop
+            RELEASE_REQUESTED: 'true'
+        - task: DotNetCoreCLI@2
+          displayName: Publish the validated package to nuget.org
+          inputs:
+            command: push
+            packagesToPush: $(Pipeline.Workspace)\drop\nuget\*.nupkg
+            nuGetFeedType: external
+            publishFeedCredentials: DatatypeChannels-ASB-NuGetOrg
