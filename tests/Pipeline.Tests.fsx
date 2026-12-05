@@ -521,6 +521,15 @@ try
         (List.ofSeq rejectedRequests = [ buildUrl ] && not (Directory.Exists rejectedArtifact)
          && not (Directory.Exists(signingDirectory rejectedArtifact))
          && not (Directory.Exists(previewDirectory rejectedArtifact)))
+    check "a set preview run ID parses unchanged" (previewRunId (string runId) = runId)
+    let unsetRequests = ResizeArray()
+    rejectsWith "fetch rejects the unset preview run ID 0" "Set previewRunId to the avs-oss" (fun () ->
+        let client = fakeAzureDevOps goodRunJson goodTimelineJson (dropZip previewName goodPreview) unsetRequests
+        fetchPreview client (previewRunId "0") rejectedArtifact |> ignore)
+    check "an unset run ID requests and writes nothing"
+        (unsetRequests.Count = 0 && not (Directory.Exists rejectedArtifact)
+         && not (Directory.Exists(signingDirectory rejectedArtifact))
+         && not (Directory.Exists(previewDirectory rejectedArtifact)))
     let untestedRequests = ResizeArray()
     let untestedTimeline = timelineJson (changeEntries integrationEntries (finished "skipped") goodTimeline)
     rejectsWith "fetch rejects a succeeded run whose integration stage was deselected" "stage integration completed/skipped"
@@ -809,6 +818,8 @@ try
             [ "-t"; "promote-fetch" ] (promotionEnvironment freshArtifact) |> ignore
         expect "promote-fetch requires a numeric preview run ID" false "PREVIEW_RUN_ID must be an unsigned"
             [ "-t"; "promote-fetch" ] (promotionEnvironment freshArtifact @ [ "PREVIEW_RUN_ID", "latest" ]) |> ignore
+        expect "promote-fetch rejects the unset preview run ID 0 before the token" false "Set previewRunId"
+            [ "-t"; "promote-fetch" ] (promotionEnvironment freshArtifact @ [ "PREVIEW_RUN_ID", "0" ]) |> ignore
         expect "promote-fetch requires the avs-oss token before any request" false "Configure AVS_OSS_TOKEN"
             [ "-t"; "promote-fetch" ] (promotionEnvironment freshArtifact @ [ "PREVIEW_RUN_ID", "1432" ]) |> ignore
     else
@@ -1193,10 +1204,10 @@ check "promotion declares the NonAzure release category"
     (official.Contains("\n  parameters:\n    release:\n      category: NonAzure\n"))
 check "promotion does not reuse the PR build stage" (not (official.Contains("build.yml@self")))
 check "promotion is manual only" (official.Contains("\ntrigger: none\n") && official.Contains("\npr: none\n"))
-check "promotion takes a required numeric preview run ID"
-    (single "- name: previewRunId" official |> fun parameter -> hasLines [ "type: number" ] parameter && not (parameter.Contains("default:")))
-check "release default is off"
-    (single "- name: publishPackage" official |> hasLines ["type: boolean"; "default: false"])
+// Azure DevOps expands the YAML without parameters for the Triggers page; promote-fetch rejects 0.
+check "promotion takes a numeric preview run ID defaulting to unset 0"
+    (single "- name: previewRunId" official |> hasLines [ "type: number"; "default: 0" ])
+check "promotion has no publishPackage switch" (official.Length > 0 && not (official.Contains("publishPackage")))
 check "promotion build stage requires a manual master run" (hasCondition manualConditions buildStage)
 check "promotion build job runs on the OneBranch Windows pool"
     (shape (single "pool:" buildJob) = ["pool:"; "type: windows"])
@@ -1243,9 +1254,12 @@ check "preview fetch masks the avs-oss token before build.fsx reads it"
      && fetchStep |> hasLines [ "scriptType: ps"; "addSpnToEnvironment: false"; "useGlobalConfig: false"
                                 "visibleAzLogin: false"; "PREVIEW_RUN_ID: ${{ parameters.previewRunId }}" ])
 
-check "release compiled only with explicit opt-in"
+let stageIndents name =
+    official.Split('\n') |> Array.filter (fun line -> line.TrimStart() = $"- stage: {name}") |> Array.map indent
+// Rejecting the environment approval is the dry run; no template condition compiles release out.
+check "release stage is unconditional, a sibling of build"
     (release <> "" && occurrences "- stage: release" official = 1
-     && (single "- ${{ if eq(parameters.publishPackage, true) }}:" official).Contains(release))
+     && stageIndents "release" = stageIndents "build" && not (official.Contains("${{ if")))
 check "release depends only on the promotion build" (release |> hasLines [ "dependsOn: build" ])
 check "release requires a manual master run" (hasCondition manualConditions release)
 check "release targets the Production release environment"

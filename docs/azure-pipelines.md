@@ -40,8 +40,8 @@ in-build signing official pipeline no longer exist. Do not recreate them.
 | Master push (preview) | Yes, `X.Y.N-preview` | Yes | No | Preview feed, after tests pass |
 | Manual master run (preview) | Same as master push | Yes | No | Preview feed, after tests pass |
 | Tag push or non-master branch (preview) | Stages skipped | No | No | Never |
-| Manual master run (promotion), `publishPackage: false` | No rebuild; repack only | No | Yes | Never; sign and stage only |
-| Manual master run (promotion), `publishPackage: true` | No rebuild; repack only | No | Yes | nuget.org, after approval |
+| Manual master run (promotion), approval rejected | No rebuild; repack only | No | Yes | Never; sign and stage only |
+| Manual master run (promotion), approval granted | No rebuild; repack only | No | Yes | nuget.org |
 
 `build.fsx` is the single entrypoint for local and pipeline orchestration. It
 uses the existing FAKE target engine. The YAML files stay separate trust
@@ -140,11 +140,11 @@ deploy namespaces, resource groups or role assignments.
 
 The definition `DatatypeChannels.ASB` lives in `\Custom\Azure-Dedicated`. It was
 created through Start Right as a OneBranch pipeline with a GitHub OAuth webhook.
-The YAML has `trigger: none` and `pr: none`. Run it manually on master with two
-parameters:
-
-- `previewRunId`: the `avs-oss` preview run ID to promote.
-- `publishPackage`: default `false`, which signs and stages only.
+The YAML has `trigger: none` and `pr: none`. Run it manually on master with one
+parameter, `previewRunId`: the `avs-oss` preview run ID to promote. It defaults to
+`0` (not set) so Azure DevOps can show the trigger and run views; `promote-fetch`
+rejects `0`. Every run signs and stages the package, then waits for release
+approval. Rejecting the approval is a dry run.
 
 Every stage also requires repository `Azure/DatatypeChannels.ASB`, reason
 `Manual` and `refs/heads/master`.
@@ -179,7 +179,7 @@ There is no rebuild and no second integration run. Integration already gated the
 preview. Promotion changes only signatures and the version, and every other byte
 is asserted identical to the tested preview.
 
-### Release stage (only when `publishPackage: true`)
+### Release stage
 
 The stage is a OneBranch deployment job on the ADO environment
 `DatatypeChannels-ASB-Release`. It sets `ob_release_environment: Production`,
@@ -339,8 +339,8 @@ the `NuGet.config` copied into the drop.
    conditions and `promote-fetch` checks gate its use.
 3. **NuGet connection.** The external NuGet [service connection][nuget-connection]
    `DatatypeChannels-ASB-NuGetOrg` points to `https://api.nuget.org/v3/index.json`.
-   It is authorized for definition 491748 only. Only `publishPackage: true` runs
-   reference it.
+   It is authorized for definition 491748 only. Only the approved release stage
+   uses it.
 4. **Release approval.** The ADO environment `DatatypeChannels-ASB-Release` has an
    approval check: approvers Eugene Tolmachev and Lara Bailen Boluda, one approval
    required, the requester cannot approve, 3-day timeout. OneBranch applies
@@ -383,15 +383,14 @@ boundary. Do not enable a connection until its checks are in place.
    feed.
 3. If you want, try the preview from the preview feed.
 4. Queue definition 491748 on master with `previewRunId` set to the `avs-oss`
-   preview run ID and `publishPackage: false`. Check the signer subjects, the
-   computed version and the package hash.
+   preview run ID. When the release stage asks for approval, check the build
+   stage's signer subjects, computed version and package hash first.
 5. If the nuget.org key has expired, create a new scoped key and update
    `DatatypeChannels-ASB-NuGetOrg`.
-6. Queue 491748 again with the same `previewRunId` and `publishPackage: true`.
-7. Approve the release stage.
+6. Approve the release stage, or reject it to stop without publishing.
 
-Automatic pushes, tag runs, default promotion runs, PRs and failed tests never
-publish to nuget.org.
+Automatic pushes, tag runs, unapproved promotion runs, PRs and failed tests
+never publish to nuget.org.
 
 ## Cutover and cleanup
 

@@ -76,12 +76,11 @@ CI and release use three Azure Pipelines:
 
 All three install the `global.json`-pinned SDK with `UseDotNet@2` (an approved
 runtime download). None of them authenticates to the dependency feed.
-Release is an explicitly opted-in manual promotion run (`publishPackage: true`),
+Release is a manual promotion run that waits for approval before publishing,
 not a Git tag trigger. The `publish` target validates the signed, promoted
 artifact without building or packing; `DotNetCoreCLI@2` then pushes it to
 nuget.org through an external NuGet service connection after release approval.
-The preview and promotion pipelines have not run yet, and administrator setup is
-still required; this is not evidence of production readiness.
+The preview pipeline has run end to end; the promotion pipeline has not run yet.
 No pipeline runs local `init`; `initCI` remains retired and fails closed.
 The default local target is still `test`, which contacts Azure. See the
 [pipeline setup and cutover guide](docs/azure-pipelines.md) for administrator
