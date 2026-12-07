@@ -771,11 +771,17 @@ if (-not $signature.SignerCertificate.Subject.StartsWith('CN=Microsoft Corporati
             if Directory.Exists path && not (Seq.isEmpty (Directory.EnumerateFileSystemEntries path)) then
                 invalidOp "Promotion requires empty artifact, signing and preview directories."
 
+    /// The preview run to promote; 0 is the pipeline parameter's "not set" default.
+    let previewRunId (value: string) =
+        match unsigned "PREVIEW_RUN_ID" value with
+        | 0u -> invalidOp "Set previewRunId to the avs-oss DatatypeChannels.ASB-Preview run to promote."
+        | runId -> runId
+
     let promoteFetch artifact =
         assertPromotion ()
         Signing.assertWindows ()
         assertEmpty [ artifact; signingDirectory artifact; previewDirectory artifact ]
-        let runId = unsigned "PREVIEW_RUN_ID" (required "PREVIEW_RUN_ID")
+        let runId = required "PREVIEW_RUN_ID" |> previewRunId
         let token = required "AVS_OSS_TOKEN"
         use client = new HttpClient(Timeout = TimeSpan.FromMinutes 10.0)
         let promotion = fetchPreview (azureDevOps client token) runId artifact
